@@ -106,7 +106,7 @@ pub struct Fundamentals {
 }
 
 impl Fundamentals {
-    /// Starts the service. Touches neither disk nor network until something is demanded.
+    /// Starts the service. Touches neither disk nor network until something is asked for.
     pub fn new(config: Config) -> Self {
         let inner = Arc::new(Inner {
             store: Mutex::new(Store::new(config.cache_dir.clone())),

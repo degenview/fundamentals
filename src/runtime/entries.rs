@@ -5,7 +5,7 @@ use crate::{CorporateActions, Error, Symbol};
 use std::collections::HashMap;
 use std::time::Duration;
 
-/// The most securities kept in memory; the ones nobody demands go first, oldest first.
+/// The most securities kept in memory; those not asked for longest go first.
 const CAPACITY: usize = 256;
 /// The first wait after a failure that may pass; each further one is four times as long.
 const FIRST_BACKOFF_MS: i64 = 30_000;
