@@ -31,8 +31,8 @@ let service = Fundamentals::new(Config {
     on_change: Arc::new(|| println!("changed")),
 });
 let apple = Symbol::new("AAPL").expect("a ticker");
-// Keep the lease for as long as the data is wanted.
-let _lease = service.demand(&apple, Priority::Interactive);
+// Ask each time the data is about to be shown: it downloads only what is stale.
+service.request(&apple, Priority::Interactive);
 let snapshot = service.snapshot(&apple);
 ```
 
@@ -40,6 +40,7 @@ let snapshot = service.snapshot(&apple);
 
 - No method blocks on the network or disk except `Fundamentals::clear`.
 - Cached data is shown at once and refreshed when stale; a failed download keeps it.
+- Nothing is scheduled: a security nobody asks for is never downloaded.
 - A value a provider does not give is absent, never zero. Nothing is estimated or inferred.
 - It owns no HTTP stack (`Transport`), credential store or user interface.
 

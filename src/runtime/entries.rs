@@ -12,7 +12,7 @@ const FIRST_BACKOFF_MS: i64 = 30_000;
 const MAX_BACKOFF_MS: i64 = 15 * 60 * 1_000;
 /// The least a provider that is limiting requests is left alone.
 const MIN_RATE_LIMIT_WAIT: Duration = Duration::from_secs(60);
-/// A failure only the user can mend: not asked again until [`Entries::retry_failed`].
+/// A failure only the user can mend: not tried again until [`Entries::retry_failed`].
 const NEVER: i64 = i64::MAX;
 
 /// A security to work on, claimed by one worker.
@@ -25,8 +25,8 @@ pub(super) struct Job {
 #[derive(Default)]
 pub(super) struct Entry {
     snapshot: Snapshot,
-    /// Live leases per [`Priority`].
-    demand: [u32; 3],
+    /// Waiting for a worker, at this priority.
+    queued: Option<Priority>,
     busy: bool,
     cache_read: bool,
     due_ms: i64,
@@ -35,16 +35,6 @@ pub(super) struct Entry {
 }
 
 impl Entry {
-    fn priority(&self) -> Option<Priority> {
-        [
-            Priority::Interactive,
-            Priority::Visible,
-            Priority::Background,
-        ]
-        .into_iter()
-        .find(|&priority| self.demand[priority as usize] > 0)
-    }
-
     /// The cache answered. `fresh_until` is set when there is nothing to download yet.
     pub(super) fn cached(
         &mut self,
@@ -102,23 +92,22 @@ impl Entries {
         self.shut_down
     }
 
-    pub(super) fn demand(&mut self, symbol: &Symbol, priority: Priority) {
+    /// Notes that `symbol` is wanted. Returns whether this queued work.
+    pub(super) fn request(&mut self, symbol: &Symbol, priority: Priority, now_ms: i64) -> bool {
         self.tick += 1;
         let tick = self.tick;
         let entry = self.map.entry(symbol.clone()).or_default();
-        entry.demand[priority as usize] += 1;
         entry.touched = tick;
-        if !entry.cache_read {
-            entry.snapshot.loading = true;
+        let wanted = !entry.busy && (!entry.cache_read || now_ms >= entry.due_ms);
+        let queued = wanted && entry.queued.is_none();
+        if wanted {
+            entry.queued = entry.queued.max(Some(priority));
+            if !entry.cache_read {
+                entry.snapshot.loading = true;
+            }
         }
         self.evict();
-    }
-
-    pub(super) fn release(&mut self, symbol: &Symbol, priority: Priority) {
-        if let Some(entry) = self.map.get_mut(symbol) {
-            let count = &mut entry.demand[priority as usize];
-            *count = count.saturating_sub(1);
-        }
+        queued
     }
 
     fn evict(&mut self) {
@@ -126,7 +115,7 @@ impl Entries {
             let oldest = self
                 .map
                 .iter()
-                .filter(|(_, entry)| entry.priority().is_none() && !entry.busy)
+                .filter(|(_, entry)| entry.queued.is_none() && !entry.busy)
                 .min_by_key(|(_, entry)| entry.touched)
                 .map(|(symbol, _)| symbol.clone());
             let Some(oldest) = oldest else {
@@ -147,18 +136,19 @@ impl Entries {
         self.map.get_mut(symbol)
     }
 
-    /// The most wanted security that is due, the longest overdue among equals.
-    pub(super) fn claim(&mut self, now_ms: i64, generation: u64) -> Option<Job> {
+    /// The most wanted queued security, the one asked for last among equals: what the user is
+    /// looking at now.
+    pub(super) fn claim(&mut self, generation: u64) -> Option<Job> {
         let (symbol, entry) = self
             .map
             .iter_mut()
-            .filter(|(_, entry)| !entry.busy && entry.due_ms <= now_ms)
             .filter_map(|(symbol, entry)| {
-                let priority = entry.priority()?;
-                Some(((priority, std::cmp::Reverse(entry.due_ms)), symbol, entry))
+                let rank = (entry.queued?, entry.touched);
+                Some((rank, symbol, entry))
             })
             .max_by_key(|(rank, _, _)| *rank)
             .map(|(_, symbol, entry)| (symbol, entry))?;
+        entry.queued = None;
         entry.busy = true;
         entry.snapshot.loading = true;
         Some(Job {
@@ -171,18 +161,8 @@ impl Entries {
     pub(super) fn finish(&mut self, symbol: &Symbol) {
         if let Some(entry) = self.map.get_mut(symbol) {
             entry.busy = false;
-            // Cleared while it ran: it is still due and still loading.
-            entry.snapshot.loading = !entry.cache_read;
+            entry.snapshot.loading = false;
         }
-    }
-
-    /// When the next demanded security that no worker has is due.
-    pub(super) fn next_due_ms(&self) -> Option<i64> {
-        self.map
-            .values()
-            .filter(|entry| !entry.busy && entry.priority().is_some())
-            .map(|entry| entry.due_ms)
-            .min()
     }
 
     pub(super) fn retry_failed(&mut self) {
@@ -194,18 +174,13 @@ impl Entries {
         }
     }
 
+    /// Drops everything. What a worker holds is kept, emptied, until it lets go.
     pub(super) fn forget(&mut self) {
-        self.map
-            .retain(|_, entry| entry.busy || entry.priority().is_some());
+        self.map.retain(|_, entry| entry.busy);
         for entry in self.map.values_mut() {
             *entry = Entry {
-                demand: entry.demand,
-                busy: entry.busy,
+                busy: true,
                 touched: entry.touched,
-                snapshot: Snapshot {
-                    loading: true,
-                    ..Snapshot::default()
-                },
                 ..Entry::default()
             };
         }

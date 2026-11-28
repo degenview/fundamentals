@@ -81,8 +81,19 @@ fn settled(snapshot: &Snapshot) -> bool {
     !snapshot.loading
 }
 
+/// Asks, as a caller showing the data would, and waits for the answer.
+fn ask(service: &Fundamentals, changes: &mpsc::Receiver<()>) -> Snapshot {
+    service.request(&symbol(), Priority::Interactive);
+    until(service, changes, settled)
+}
+
+/// Gives a worker the chance to send something it should not.
+fn quiet() {
+    std::thread::sleep(Duration::from_millis(30));
+}
+
 #[test]
-fn nothing_is_asked_until_something_is_demanded() {
+fn nothing_is_fetched_until_something_is_asked_for() {
     let rig = Rig::new();
     let (service, _changes) = rig.service();
     let snapshot = service.snapshot(&symbol());
@@ -91,41 +102,40 @@ fn nothing_is_asked_until_something_is_demanded() {
 }
 
 #[test]
-fn a_demanded_security_is_downloaded_once_and_shared() {
+fn asking_over_and_over_downloads_once() {
     let rig = Rig::new();
     let (service, changes) = rig.service();
-    let _first = service.demand(&symbol(), Priority::Interactive);
+    service.request(&symbol(), Priority::Visible);
     assert!(service.snapshot(&symbol()).loading);
-    let _second = service.demand(&symbol(), Priority::Visible);
+    for _ in 0..100 {
+        service.request(&symbol(), Priority::Interactive);
+    }
     let snapshot = until(&service, &changes, settled);
     assert_eq!(dividends(&snapshot), 1);
     assert_eq!(snapshot.error, None);
+    ask(&service, &changes);
+    quiet();
     assert_eq!(rig.requests(), 1);
 }
 
 #[test]
-fn it_is_downloaded_again_only_after_an_hour_and_only_while_demanded() {
+fn it_is_downloaded_again_after_an_hour_and_only_when_asked_for() {
     let rig = Rig::new();
     let (service, changes) = rig.service();
-    let lease = service.demand(&symbol(), Priority::Interactive);
-    until(&service, &changes, settled);
+    ask(&service, &changes);
     rig.transport
         .respond("corporate-actions", 200, TWO_DIVIDENDS);
 
     rig.clock.advance(ACTIONS_TTL_MS - 1);
-    service.wake();
-    std::thread::sleep(Duration::from_millis(30));
+    ask(&service, &changes);
+    quiet();
     assert_eq!(rig.requests(), 1);
 
     rig.clock.advance(1);
-    service.wake();
+    quiet();
+    assert_eq!(rig.requests(), 1, "nobody asked");
+    service.request(&symbol(), Priority::Interactive);
     until(&service, &changes, |snapshot| dividends(snapshot) == 2);
-
-    drop(lease);
-    rig.clock.advance(ACTIONS_TTL_MS);
-    service.wake();
-    std::thread::sleep(Duration::from_millis(30));
-    assert_eq!(rig.requests(), 2);
 }
 
 #[test]
@@ -133,12 +143,10 @@ fn the_cache_answers_after_a_restart_without_a_request_while_fresh() {
     let rig = Rig::new();
     {
         let (service, changes) = rig.service();
-        let _lease = service.demand(&symbol(), Priority::Interactive);
-        until(&service, &changes, settled);
+        ask(&service, &changes);
     }
     let (service, changes) = rig.service();
-    let _lease = service.demand(&symbol(), Priority::Interactive);
-    let snapshot = until(&service, &changes, settled);
+    let snapshot = ask(&service, &changes);
     assert_eq!(dividends(&snapshot), 1);
     assert_eq!(rig.requests(), 1);
 }
@@ -147,20 +155,23 @@ fn the_cache_answers_after_a_restart_without_a_request_while_fresh() {
 fn good_data_stays_when_a_download_fails_and_a_retry_comes_later() {
     let rig = Rig::new();
     let (service, changes) = rig.service();
-    let _lease = service.demand(&symbol(), Priority::Interactive);
-    until(&service, &changes, settled);
+    ask(&service, &changes);
 
     rig.transport.fail("corporate-actions");
     rig.clock.advance(ACTIONS_TTL_MS);
-    service.wake();
+    service.request(&symbol(), Priority::Interactive);
     let failed = until(&service, &changes, |snapshot| snapshot.error.is_some());
     assert_eq!(dividends(&failed), 1);
     assert!(matches!(failed.error, Some(Error::Network { .. })));
 
     rig.transport
         .respond("corporate-actions", 200, TWO_DIVIDENDS);
-    rig.clock.advance(30_000);
-    service.wake();
+    rig.clock.advance(29_999);
+    ask(&service, &changes);
+    quiet();
+    assert_eq!(rig.requests(), 2, "still backing off");
+    rig.clock.advance(1);
+    service.request(&symbol(), Priority::Interactive);
     let recovered = until(&service, &changes, |snapshot| dividends(snapshot) == 2);
     assert_eq!(recovered.error, None);
 }
@@ -170,33 +181,32 @@ fn without_keys_nothing_is_sent_until_they_are_saved() {
     let rig = Rig::new();
     rig.alpaca.set_configured(false);
     let (service, changes) = rig.service();
-    let _lease = service.demand(&symbol(), Priority::Interactive);
-    let snapshot = until(&service, &changes, |snapshot| snapshot.error.is_some());
+    let snapshot = ask(&service, &changes);
     assert_eq!(
         snapshot.error,
         Some(Error::MissingCredentials(Provider::Alpaca))
     );
     rig.clock.advance(24 * ACTIONS_TTL_MS);
-    service.wake();
-    std::thread::sleep(Duration::from_millis(30));
+    ask(&service, &changes);
+    quiet();
     assert_eq!(rig.requests(), 0);
 
     rig.alpaca.set_configured(true);
     service.retry();
+    service.request(&symbol(), Priority::Interactive);
     let snapshot = until(&service, &changes, |snapshot| dividends(snapshot) == 1);
     assert_eq!(snapshot.error, None);
 }
 
 #[test]
-fn clearing_deletes_the_cache_and_downloads_again_what_is_demanded() {
+fn clearing_deletes_the_cache_and_the_next_request_downloads_again() {
     let rig = Rig::new();
     let (service, changes) = rig.service();
-    let _lease = service.demand(&symbol(), Priority::Interactive);
-    until(&service, &changes, settled);
+    ask(&service, &changes);
     service.clear().expect("clear");
-    until(&service, &changes, |snapshot| {
-        settled(snapshot) && dividends(snapshot) == 1
-    });
+    assert!(service.snapshot(&symbol()).actions.is_none());
+    let snapshot = ask(&service, &changes);
+    assert_eq!(dividends(&snapshot), 1);
     assert_eq!(rig.requests(), 2);
 }
 
@@ -205,7 +215,6 @@ fn the_revision_rises_with_every_change() {
     let rig = Rig::new();
     let (service, changes) = rig.service();
     let before = service.revision();
-    let _lease = service.demand(&symbol(), Priority::Interactive);
-    until(&service, &changes, settled);
+    ask(&service, &changes);
     assert!(service.revision() > before);
 }

@@ -4,8 +4,8 @@
 //! The entry point is [`Fundamentals`]. It is cheap to clone, never blocks its caller, and does
 //! its network and disk work on threads of its own:
 //!
-//! 1. [`Fundamentals::demand`] says a security is wanted. The returned [`Lease`] keeps it
-//!    refreshed for as long as it is held.
+//! 1. [`Fundamentals::request`] says a security is wanted, each time it is about to be shown.
+//!    It queues a download only when what is there is stale.
 //! 2. [`Fundamentals::snapshot`] returns what is known now, from memory: the cached data first,
 //!    then the refreshed data.
 //! 3. The [`Config::on_change`] callback says a snapshot changed.
@@ -35,7 +35,7 @@ pub use clock::{Clock, SystemClock};
 pub use day::{Day, ParseDayError};
 pub use error::{Error, Provider};
 pub use events::{CashCharacter, CorporateActions, Dividend, Payment, Split};
-pub use runtime::{Config, Dataset, Fundamentals, Lease, Priority, Snapshot};
+pub use runtime::{Config, Dataset, Fundamentals, Priority, Snapshot};
 pub use security::Symbol;
 #[cfg(feature = "ureq")]
 pub use transport::UreqTransport;

@@ -1,8 +1,9 @@
-//! The service: what is demanded, when it is fetched again, and what is known now.
+//! The service: what is asked for, when it is fetched again, and what is known now.
 //!
-//! A security is demanded by holding a [`Lease`]. Workers read its cache first and publish that,
-//! then fetch what is stale. Data that was good stays until newer data replaces it: a failed
-//! download adds an error beside it and is retried later.
+//! A caller asks for a security each time it is about to show it. Nothing is fetched that is not
+//! asked for, and nothing is scheduled: when nobody asks, nothing happens. Workers read the cache
+//! first and publish that, then download what is stale. Data that was good stays until newer data
+//! replaces it: a failed download adds an error beside it, and a later request tries again.
 
 mod entries;
 
@@ -13,7 +14,7 @@ use crate::{AlpacaCredentials, Clock, CorporateActions, Day, Error, Provider, Sy
 use entries::{Entries, Job};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 const WORKERS: usize = 2;
@@ -21,9 +22,6 @@ const WORKERS: usize = 2;
 const ACTIONS_TTL_MS: i64 = 60 * 60 * 1_000;
 /// Alpaca's free plan allows 200 requests a minute.
 const ALPACA_GAP: Duration = Duration::from_millis(300);
-/// The longest a worker sleeps before looking again, so a clock that jumps (a machine that slept)
-/// is noticed.
-const MAX_NAP: Duration = Duration::from_secs(60);
 
 /// What the service is built from.
 pub struct Config {
@@ -39,7 +37,7 @@ pub struct Config {
     pub on_change: Arc<dyn Fn() + Send + Sync>,
 }
 
-/// How much a security is wanted: what is on screen goes first.
+/// How much a security is wanted: what the user is looking at goes first.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Priority {
     /// Wanted, not looked at.
@@ -107,22 +105,6 @@ pub struct Fundamentals {
     owner: Arc<Owner>,
 }
 
-/// Keeps one security refreshed while it is held.
-#[must_use = "a lease that is dropped at once demands nothing"]
-pub struct Lease {
-    inner: Weak<Inner>,
-    symbol: Symbol,
-    priority: Priority,
-}
-
-impl Drop for Lease {
-    fn drop(&mut self) {
-        if let Some(inner) = self.inner.upgrade() {
-            lock(&inner.entries).release(&self.symbol, self.priority);
-        }
-    }
-}
-
 impl Fundamentals {
     /// Starts the service. Touches neither disk nor network until something is demanded.
     pub fn new(config: Config) -> Self {
@@ -152,18 +134,18 @@ impl Fundamentals {
         &self.owner.0
     }
 
-    /// Asks for `symbol` to be loaded and kept fresh until the lease is dropped.
-    pub fn demand(&self, symbol: &Symbol, priority: Priority) -> Lease {
-        lock(&self.inner().entries).demand(symbol, priority);
-        self.inner().wake.notify_all();
-        Lease {
-            inner: Arc::downgrade(self.inner()),
-            symbol: symbol.clone(),
-            priority,
+    /// Asks for `symbol`. Cheap and idempotent: call it every time the data is about to be
+    /// shown, such as once a frame. Work is queued only when nothing has been read yet or what is
+    /// there is stale.
+    pub fn request(&self, symbol: &Symbol, priority: Priority) {
+        let inner = self.inner();
+        let now = inner.config.clock.now_ms();
+        if lock(&inner.entries).request(symbol, priority, now) {
+            inner.wake.notify_one();
         }
     }
 
-    /// What is known about `symbol` now, from memory. A security nobody demanded is empty.
+    /// What is known about `symbol` now, from memory. A security nobody asked for is empty.
     pub fn snapshot(&self, symbol: &Symbol) -> Snapshot {
         lock(&self.inner().entries).snapshot(symbol)
     }
@@ -173,14 +155,14 @@ impl Fundamentals {
         self.inner().revision.load(Ordering::Acquire)
     }
 
-    /// Asks again for everything that failed, without waiting. Call it when the user saved keys
-    /// or the connection came back.
+    /// Lets everything that failed be tried again by its next request, without waiting. Call it
+    /// when the user saved keys or the connection came back.
     pub fn retry(&self) {
         lock(&self.inner().entries).retry_failed();
-        self.inner().wake.notify_all();
+        self.inner().changed();
     }
 
-    /// Deletes the cache and forgets what is in memory. What is demanded is downloaded again.
+    /// Deletes the cache and forgets what is in memory. The next request downloads again.
     pub fn clear(&self) -> Result<(), Error> {
         let inner = self.inner();
         let cleared = {
@@ -190,14 +172,7 @@ impl Fundamentals {
         };
         lock(&inner.entries).forget();
         inner.changed();
-        inner.wake.notify_all();
         cleared
-    }
-
-    /// Makes the workers look at the clock again. For tests that move a [`Clock`] by hand.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn wake(&self) {
-        self.inner().wake.notify_all();
     }
 }
 
@@ -210,22 +185,14 @@ impl Inner {
                     if entries.is_shut_down() {
                         return;
                     }
-                    let now = self.config.clock.now_ms();
                     let generation = self.generation.load(Ordering::Acquire);
-                    if let Some(job) = entries.claim(now, generation) {
+                    if let Some(job) = entries.claim(generation) {
                         break job;
                     }
-                    let nap = entries
-                        .next_due_ms()
-                        .map_or(MAX_NAP, |due| {
-                            Duration::from_millis(due.saturating_sub(now).max(1) as u64)
-                        })
-                        .min(MAX_NAP);
                     entries = self
                         .wake
-                        .wait_timeout(entries, nap)
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .0;
+                        .wait(entries)
+                        .unwrap_or_else(PoisonError::into_inner);
                 }
             };
             self.run(&job);
