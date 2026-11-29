@@ -3,15 +3,19 @@
 use super::Inner;
 use super::entries::Payload;
 use crate::company::{names_agree, sec_ticker};
+use crate::financials::parse_facts;
 use crate::lock::lock;
 use crate::sec::{Access, TickerList};
 use crate::store::{EVERYTHING, Table};
-use crate::{CompanyFilings, Day, Error, Filing, NoCompany, Provider, Symbol, runtime::Dataset};
+use crate::{
+    CompanyFacts, CompanyFilings, Day, Error, Filing, NoCompany, Provider, Symbol, runtime::Dataset,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 pub(super) const ACTIONS_TTL_MS: i64 = 60 * 60 * 1_000;
 pub(super) const FILINGS_TTL_MS: i64 = 15 * 60 * 1_000;
+pub(super) const FACTS_TTL_MS: i64 = 24 * 60 * 60 * 1_000;
 /// How long a security's company stays confirmed, and EDGAR's ticker list fresh.
 pub(super) const IDENTITY_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
 
@@ -41,6 +45,10 @@ impl Inner {
             Table::Filings => {
                 let (at, stored) = store.read::<StoredFilings>(symbol.as_str(), table).ok()??;
                 Some((at, Payload::Filings(dataset(stored.company, at))))
+            }
+            Table::Facts => {
+                let (at, value) = store.read(symbol.as_str(), table).ok()??;
+                Some((at, Payload::Facts(dataset(value, at))))
             }
             Table::Tickers => None,
         }
@@ -124,6 +132,53 @@ impl Inner {
                 filings: newest_first(submissions.filings),
             },
         })
+    }
+
+    /// The company's facts, and whether they hold its newest report's figures. The company is
+    /// the one its filings were confirmed to be.
+    pub(super) fn download_facts(&self, symbol: &Symbol) -> Result<(CompanyFacts, bool), Error> {
+        let now = self.config.clock.now_ms();
+        let cached = lock(&self.store)
+            .read::<StoredFilings>(symbol.as_str(), Table::Filings)
+            .ok()
+            .flatten()
+            .filter(|(at, stored)| {
+                is_fresh(*at, FILINGS_TTL_MS, now)
+                    && is_fresh(stored.verified_at_ms, IDENTITY_TTL_MS, now)
+            })
+            .map(|(_, stored)| stored);
+        let stored = match cached {
+            Some(stored) => stored,
+            None => {
+                let stored = self.download_filings(symbol)?;
+                // Kept for the filings that will be asked for next; a cache that cannot be
+                // written only costs that download again.
+                let _ = lock(&self.store).write(symbol.as_str(), Table::Filings, now, &stored);
+                stored
+            }
+        };
+        let company = &stored.company;
+        let facts = match self.sec.company_facts(&self.access(), company.cik)? {
+            Some(body) => {
+                parse_facts(&body, &company.filings).map_err(|detail| Error::Malformed {
+                    provider: Provider::Sec,
+                    detail,
+                })?
+            }
+            None => CompanyFacts::default(),
+        };
+        let complete = company
+            .latest_report()
+            .is_none_or(|report| facts.includes(&report.accession));
+        Ok((facts, complete))
+    }
+
+    /// A report newer than the facts held makes them due, though not more often than filings
+    /// are looked for.
+    pub(super) fn hurry_facts(&self, symbol: &Symbol, company: &CompanyFilings, now: i64) {
+        if let Some(report) = company.latest_report() {
+            lock(&self.entries).hurry_facts(symbol, &report.accession, FILINGS_TTL_MS, now);
+        }
     }
 
     /// The company of `symbol`: EDGAR must list the ticker under a name that agrees with the

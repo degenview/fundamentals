@@ -13,11 +13,11 @@ use crate::pace::Pacer;
 use crate::sec::{Sec, TickerList};
 use crate::store::{Store, Table};
 use crate::{
-    AlpacaCredentials, Clock, CompanyFilings, CorporateActions, Error, SecContact, Symbol,
-    Transport,
+    AlpacaCredentials, Clock, CompanyFacts, CompanyFilings, CorporateActions, Error, SecContact,
+    Symbol, Transport,
 };
 use entries::{Entries, Job, Payload};
-use loads::{ACTIONS_TTL_MS, FILINGS_TTL_MS, dataset, is_fresh};
+use loads::{ACTIONS_TTL_MS, FACTS_TTL_MS, FILINGS_TTL_MS, dataset, is_fresh};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -81,6 +81,8 @@ pub enum Part {
     Actions,
     /// The company and its filings, from SEC EDGAR.
     Filings,
+    /// The company's reported figures, from SEC EDGAR's XBRL facts.
+    Facts,
 }
 
 /// What is known about one dataset now.
@@ -121,6 +123,8 @@ pub struct Snapshot {
     pub actions: Slot<CorporateActions>,
     /// The company and its filings.
     pub filings: Slot<CompanyFilings>,
+    /// The figures it reported.
+    pub facts: Slot<CompanyFacts>,
 }
 
 struct Inner {
@@ -258,6 +262,7 @@ impl Inner {
         let (table, ttl) = match part {
             Part::Actions => (Table::Actions, ACTIONS_TTL_MS),
             Part::Filings => (Table::Filings, FILINGS_TTL_MS),
+            Part::Facts => (Table::Facts, FACTS_TTL_MS),
         };
         if job.read_cache {
             let cached = self.cached(symbol, table);
@@ -276,17 +281,29 @@ impl Inner {
         let outcome = match part {
             Part::Actions => self.download_actions(symbol).map(|actions| {
                 self.keep(job, table, &actions)
-                    .map(|(now, error)| (Payload::Actions(dataset(actions, now)), error, now))
+                    .map(|(now, error)| (Payload::Actions(dataset(actions, now)), error, now + ttl))
             }),
             Part::Filings => self.download_filings(symbol).map(|stored| {
                 self.keep(job, table, &stored).map(|(now, error)| {
-                    (Payload::Filings(dataset(stored.company, now)), error, now)
+                    self.hurry_facts(symbol, &stored.company, now);
+                    (
+                        Payload::Filings(dataset(stored.company, now)),
+                        error,
+                        now + ttl,
+                    )
+                })
+            }),
+            Part::Facts => self.download_facts(symbol).map(|(facts, complete)| {
+                self.keep(job, table, &facts).map(|(now, error)| {
+                    // EDGAR adds a new report's figures a while after the report itself.
+                    let ttl = if complete { ttl } else { FILINGS_TTL_MS };
+                    (Payload::Facts(dataset(facts, now)), error, now + ttl)
                 })
             }),
         };
         match outcome {
-            Ok(Some((data, cache_error, now))) => {
-                self.publish(job, |entry| entry.downloaded(data, cache_error, now + ttl));
+            Ok(Some((data, cache_error, due))) => {
+                self.publish(job, |entry| entry.downloaded(data, cache_error, due));
             }
             // The cache was cleared while this ran.
             Ok(None) => {}

@@ -22,6 +22,7 @@ mod company;
 mod day;
 mod error;
 mod events;
+mod financials;
 mod lock;
 mod pace;
 mod runtime;
@@ -39,6 +40,10 @@ pub use company::{Cik, CompanyFilings, Filing, ResultsRelease};
 pub use day::{Day, ParseDayError};
 pub use error::{Error, NoCompany, Provider};
 pub use events::{CashCharacter, CorporateActions, Dividend, Payment, Split};
+pub use financials::{
+    CompanyFacts, Industry, MetricId, MetricKind, MetricUnit, Observation, PeriodKind, Reported,
+    Statement, StatementRow,
+};
 pub use runtime::{Config, Dataset, Fundamentals, Part, Priority, Slot, Snapshot};
 pub use sec::{SecContact, is_contact};
 pub use security::Symbol;

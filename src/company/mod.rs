@@ -96,6 +96,14 @@ pub struct CompanyFilings {
 }
 
 impl CompanyFilings {
+    /// The newest 10-Q, 10-K, 20-F or 40-F, whose figures the facts should hold.
+    pub fn latest_report(&self) -> Option<&Filing> {
+        self.filings
+            .iter()
+            .filter(|filing| releases::PERIODIC.contains(&filing.form.as_str()))
+            .max_by_key(|filing| filing.accepted_ms)
+    }
+
     /// When results came out, newest first.
     pub fn results(&self) -> Vec<ResultsRelease> {
         releases::match_releases(&self.filings)

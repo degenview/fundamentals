@@ -48,6 +48,8 @@ const NEWEST: [(&str, &str, &str, &str, &str); 3] = [
 
 fn rig() -> Rig {
     let rig = Rig::new();
+    // First, since the submissions route's text is also part of a facts address.
+    rig.transport.respond("companyfacts", 404, "");
     rig.transport
         .respond("company_tickers_exchange", 200, TICKERS);
     rig.transport.respond("/v2/assets/AAPL", 200, ASSET);
@@ -227,4 +229,78 @@ fn a_refusal_for_asking_too_much_quiets_every_sec_request() {
     rig.clock.advance(10 * 60 * 1_000);
     service.retry();
     assert_eq!(company(&ask_filings(&service, &changes)).name, "Apple Inc.");
+}
+
+const FACTS_Q3: &str = r#"{"facts":{"us-gaap":{"NetIncomeLoss":{"units":{"USD":[
+    {"start":"2024-03-31","end":"2024-06-29","val":21,"accn":"a-3","form":"10-Q",
+     "filed":"2024-08-02"}]}}}}}"#;
+
+fn ask_facts(service: &Fundamentals, changes: &mpsc::Receiver<()>) -> Snapshot {
+    service.request(&symbol(), Part::Facts, Priority::Interactive);
+    until(service, changes, |s| !s.facts.loading)
+}
+
+fn facts_requests(rig: &Rig) -> usize {
+    urls(rig)
+        .iter()
+        .filter(|u| u.contains("companyfacts"))
+        .count()
+}
+
+#[test]
+fn facts_are_of_the_confirmed_company_and_public_when_its_filing_was_accepted() {
+    use crate::{MetricId, PeriodKind};
+    let rig = rig();
+    rig.transport.respond("companyfacts", 200, FACTS_Q3);
+    let (service, changes) = rig.service();
+    let snapshot = ask_facts(&service, &changes);
+    let facts = snapshot.facts.data.expect("facts").value;
+    assert_eq!(facts.currency.as_deref(), Some("USD"));
+    // No annual report yet in the facts, so the quarter has no fiscal year to belong to.
+    assert!(
+        facts
+            .series(MetricId::NetIncome, PeriodKind::Quarter)
+            .is_empty()
+    );
+    assert!(facts.includes("a-3"));
+    assert_eq!(facts_requests(&rig), 1);
+}
+
+#[test]
+fn a_newer_report_than_the_facts_hold_fetches_them_again() {
+    let rig = rig();
+    rig.transport.respond("companyfacts", 200, FACTS_Q3);
+    let (service, changes) = rig.service();
+    ask_facts(&service, &changes);
+    ask_filings(&service, &changes);
+    assert_eq!(facts_requests(&rig), 1);
+
+    let mut newer = vec![("a-4", "2024-11-01", "10-K", "2024-09-28", "")];
+    newer.extend(NEWEST);
+    rig.transport
+        .respond("CIK0000320193.json", 200, &submissions(&newer));
+    rig.clock.advance(FILINGS_TTL_MS);
+    service.request(&symbol(), Part::Filings, Priority::Interactive);
+    until(&service, &changes, |s| {
+        s.filings
+            .data
+            .as_ref()
+            .is_some_and(|d| d.value.filings.len() == 4)
+            && !s.filings.loading
+    });
+    // Well within the day facts are otherwise fresh for.
+    ask_facts(&service, &changes);
+    until(&service, &changes, |s| !s.facts.loading);
+    quiet();
+    assert_eq!(facts_requests(&rig), 2);
+}
+
+#[test]
+fn a_registrant_without_xbrl_has_no_figures_rather_than_an_error() {
+    let rig = rig();
+    rig.transport.respond("companyfacts", 404, "");
+    let (service, changes) = rig.service();
+    let snapshot = ask_facts(&service, &changes);
+    assert_eq!(snapshot.facts.error, None);
+    assert!(snapshot.facts.data.expect("facts").value.is_empty());
 }

@@ -21,11 +21,14 @@ use std::time::Duration;
 
 const TICKERS_URL: &str = "https://www.sec.gov/files/company_tickers_exchange.json";
 const DATA_URL: &str = "https://data.sec.gov/submissions";
+const FACTS_URL: &str = "https://data.sec.gov/api/xbrl/companyfacts";
 /// Between requests: 8 a second.
 const GAP: Duration = Duration::from_millis(125);
 /// The SEC blocks a client that asks too much for about this long.
 const COOL_OFF: Duration = Duration::from_secs(10 * 60);
 const MAX_BODY_BYTES: u64 = 16 * 1024 * 1024;
+/// A large company's facts run to tens of megabytes.
+const MAX_FACTS_BYTES: u64 = 96 * 1024 * 1024;
 /// The oldest filings asked for, matching where price histories begin.
 const FIRST_YEAR: i32 = 2000;
 /// The most older pages read for one company: banks file tens of thousands of prospectuses.
@@ -71,13 +74,13 @@ impl Sec {
     }
 
     pub(crate) fn tickers(&self, access: &Access) -> Result<TickerList, Error> {
-        let body = self.get(access, TICKERS_URL.to_owned())?;
+        let body = self.get(access, TICKERS_URL.to_owned(), MAX_BODY_BYTES)?;
         wire::tickers(&body).map_err(malformed)
     }
 
     /// A company's newest filings (at least a year of them, or 1000).
     pub(crate) fn submissions(&self, access: &Access, cik: Cik) -> Result<Submissions, Error> {
-        let body = self.get(access, format!("{DATA_URL}/CIK{cik}.json"))?;
+        let body = self.get(access, format!("{DATA_URL}/CIK{cik}.json"), MAX_BODY_BYTES)?;
         wire::submissions(cik, &body).map_err(malformed)
     }
 
@@ -96,7 +99,7 @@ impl Sec {
             .map(|page| page.name.clone())
             .collect();
         for name in pages {
-            let body = self.get(access, format!("{DATA_URL}/{name}"))?;
+            let body = self.get(access, format!("{DATA_URL}/{name}"), MAX_BODY_BYTES)?;
             submissions
                 .filings
                 .extend(wire::filings_page(&body).map_err(malformed)?);
@@ -104,7 +107,24 @@ impl Sec {
         Ok(())
     }
 
-    fn get(&self, access: &Access, url: String) -> Result<Vec<u8>, Error> {
+    /// A company's XBRL facts as sent, or `None` for a registrant that files none.
+    pub(crate) fn company_facts(
+        &self,
+        access: &Access,
+        cik: Cik,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        match self.get(
+            access,
+            format!("{FACTS_URL}/CIK{cik}.json"),
+            MAX_FACTS_BYTES,
+        ) {
+            Ok(body) => Ok(Some(body)),
+            Err(Error::Status { status: 404, .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn get(&self, access: &Access, url: String, max_body_bytes: u64) -> Result<Vec<u8>, Error> {
         let provider = Provider::Sec;
         let contact = access
             .contact
@@ -125,7 +145,7 @@ impl Sec {
                 "User-Agent",
                 format!("{} {}", access.product, contact.trim()),
             )],
-            max_body_bytes: MAX_BODY_BYTES,
+            max_body_bytes,
         };
         let response = access
             .transport

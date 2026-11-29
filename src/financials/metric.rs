@@ -1,0 +1,369 @@
+//! The metric registry: the one list of what is known about a company, the XBRL concepts each
+//! figure is read from (in order of preference, per period, since filers change concepts over
+//! time) and the identifier Pine's `request.financial` uses for it.
+
+/// A concept of a taxonomy: `us-gaap` or `ifrs-full` or `dei`, and the tag.
+pub(super) type Concept = (&'static str, &'static str);
+
+/// How a metric behaves over time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MetricKind {
+    /// Accumulates over a period: revenue, cash flows. Periods can be derived by subtraction and
+    /// summed into trailing twelve months.
+    Flow,
+    /// A balance at a moment: assets, debt. Never differenced or summed.
+    Balance,
+    /// A figure per share over a period. A period derived by subtraction is only approximate,
+    /// since the share count differs between periods.
+    PerShare,
+    /// A weighted share count over a period: never derived or summed.
+    WeightedShares,
+}
+
+/// What a metric is counted in.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MetricUnit {
+    /// The reporting currency.
+    Money,
+    /// The reporting currency per share.
+    MoneyPerShare,
+    /// A number of shares.
+    Shares,
+}
+
+/// How a figure without a concept of its own is worked out, from figures of the same period.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Formula {
+    /// The first less the others.
+    Difference(&'static [MetricId]),
+    /// All added.
+    Sum(&'static [MetricId]),
+}
+
+pub(super) struct Definition {
+    pub kind: MetricKind,
+    pub unit: MetricUnit,
+    pub pine: Option<&'static str>,
+    pub concepts: &'static [Concept],
+    /// Used for a period none of the concepts covers.
+    pub formula: Option<Formula>,
+}
+
+macro_rules! metrics {
+    ($($(#[$doc:meta])* $name:ident {
+        $kind:ident, $unit:ident, pine: $pine:expr,
+        concepts: [$($concept:expr),* $(,)?] $(, formula: $formula:expr)? $(,)?
+    })*) => {
+        /// A figure about a company.
+        #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+        pub enum MetricId {
+            $($(#[$doc])* $name,)*
+        }
+
+        impl MetricId {
+            /// Every metric, in registry order.
+            pub const ALL: &'static [Self] = &[$(Self::$name,)*];
+
+            pub(super) fn definition(self) -> Definition {
+                match self {
+                    $(Self::$name => Definition {
+                        kind: MetricKind::$kind,
+                        unit: MetricUnit::$unit,
+                        pine: $pine,
+                        concepts: const { &[$($concept),*] },
+                        formula: metrics!(@formula $($formula)?),
+                    },)*
+                }
+            }
+        }
+    };
+    (@formula) => { None };
+    (@formula $formula:expr) => { Some($formula) };
+}
+
+const fn gaap(tag: &'static str) -> Concept {
+    ("us-gaap", tag)
+}
+const fn ifrs(tag: &'static str) -> Concept {
+    ("ifrs-full", tag)
+}
+
+use Formula::{Difference, Sum};
+
+metrics! {
+    /// Total revenue.
+    Revenue { Flow, Money, pine: Some("TOTAL_REVENUE"), concepts: [
+        gaap("Revenues"),
+        gaap("RevenueFromContractWithCustomerExcludingAssessedTax"),
+        gaap("RevenueFromContractWithCustomerIncludingAssessedTax"),
+        gaap("SalesRevenueNet"),
+        ifrs("Revenue"),
+        ifrs("RevenueFromContractsWithCustomers"),
+    ] }
+    /// Cost of the goods and services sold.
+    CostOfRevenue { Flow, Money, pine: Some("COST_OF_GOODS"), concepts: [
+        gaap("CostOfRevenue"),
+        gaap("CostOfGoodsAndServicesSold"),
+        gaap("CostOfGoodsSold"),
+        ifrs("CostOfSales"),
+    ] }
+    /// Revenue less cost of revenue.
+    GrossProfit { Flow, Money, pine: Some("GROSS_PROFIT"), concepts: [
+        gaap("GrossProfit"),
+        ifrs("GrossProfit"),
+    ], formula: Difference(&[Self::Revenue, Self::CostOfRevenue]) }
+    /// Research and development.
+    ResearchAndDevelopment { Flow, Money, pine: Some("RESEARCH_AND_DEV"), concepts: [
+        gaap("ResearchAndDevelopmentExpense"),
+        ifrs("ResearchAndDevelopmentExpense"),
+    ] }
+    /// Selling, general and administrative expenses.
+    SellingGeneralAdmin { Flow, Money, pine: Some("SELL_GEN_ADMIN_EXP_TOTAL"), concepts: [
+        gaap("SellingGeneralAndAdministrativeExpense"),
+        ifrs("SellingGeneralAndAdministrativeExpense"),
+    ] }
+    /// Operating expenses without the cost of revenue.
+    OperatingExpenses { Flow, Money, pine: Some("OPERATING_EXPENSES"), concepts: [
+        gaap("OperatingExpenses"),
+        ifrs("OperatingExpense"),
+    ] }
+    /// Operating income.
+    OperatingIncome { Flow, Money, pine: Some("OPER_INCOME"), concepts: [
+        gaap("OperatingIncomeLoss"),
+        ifrs("ProfitLossFromOperatingActivities"),
+    ] }
+    /// Depreciation and amortization, from the cash flow statement.
+    DepreciationAmortization {
+        Flow, Money, pine: Some("CASH_FLOW_DEPRECATION_N_AMORTIZATION"), concepts: [
+            gaap("DepreciationDepletionAndAmortization"),
+            gaap("DepreciationAmortizationAndAccretionNet"),
+            gaap("DepreciationAndAmortization"),
+            ifrs("DepreciationAndAmortisationExpense"),
+        ]
+    }
+    /// Operating income plus depreciation and amortization.
+    Ebitda { Flow, Money, pine: Some("EBITDA"), concepts: [],
+        formula: Sum(&[Self::OperatingIncome, Self::DepreciationAmortization]) }
+    /// Income before tax.
+    PretaxIncome { Flow, Money, pine: Some("PRETAX_INCOME"), concepts: [
+        gaap("IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest"),
+        gaap("IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments"),
+        ifrs("ProfitLossBeforeTax"),
+    ] }
+    /// Income tax expense.
+    IncomeTax { Flow, Money, pine: Some("INCOME_TAX"), concepts: [
+        gaap("IncomeTaxExpenseBenefit"),
+        ifrs("IncomeTaxExpenseContinuingOperations"),
+    ] }
+    /// Net income attributable to the company's shareholders.
+    NetIncome { Flow, Money, pine: Some("NET_INCOME"), concepts: [
+        gaap("NetIncomeLoss"),
+        ifrs("ProfitLossAttributableToOwnersOfParent"),
+        gaap("ProfitLoss"),
+        ifrs("ProfitLoss"),
+    ] }
+    /// Basic earnings per share.
+    EpsBasic { PerShare, MoneyPerShare, pine: Some("EARNINGS_PER_SHARE_BASIC"), concepts: [
+        gaap("EarningsPerShareBasic"),
+        ifrs("BasicEarningsLossPerShare"),
+    ] }
+    /// Diluted earnings per share.
+    EpsDiluted { PerShare, MoneyPerShare, pine: Some("EARNINGS_PER_SHARE_DILUTED"), concepts: [
+        gaap("EarningsPerShareDiluted"),
+        ifrs("DilutedEarningsLossPerShare"),
+    ] }
+    /// Diluted weighted average shares.
+    DilutedShares { WeightedShares, Shares, pine: Some("DILUTED_SHARES_OUTSTANDING"), concepts: [
+        gaap("WeightedAverageNumberOfDilutedSharesOutstanding"),
+        ifrs("AdjustedWeightedAverageShares"),
+    ] }
+    /// Net interest income, banks.
+    NetInterestIncome { Flow, Money, pine: None, concepts: [
+        gaap("InterestIncomeExpenseNet"),
+    ] }
+    /// Income that is not interest, banks.
+    NoninterestIncome { Flow, Money, pine: None, concepts: [
+        gaap("NoninterestIncome"),
+    ] }
+    /// Provision for credit losses, banks.
+    CreditLossProvision { Flow, Money, pine: None, concepts: [
+        gaap("ProvisionForLoanLeaseAndOtherLosses"),
+        gaap("ProvisionForLoanAndLeaseLosses"),
+        gaap("ProvisionForCreditLossExpenseReversal"),
+    ] }
+    /// Expenses that are not interest, banks.
+    NoninterestExpense { Flow, Money, pine: None, concepts: [
+        gaap("NoninterestExpense"),
+    ] }
+    /// Premiums earned, insurers.
+    PremiumsEarned { Flow, Money, pine: None, concepts: [
+        gaap("PremiumsEarnedNet"),
+    ] }
+    /// Net investment income, insurers.
+    NetInvestmentIncome { Flow, Money, pine: None, concepts: [
+        gaap("NetInvestmentIncome"),
+    ] }
+    /// Claims, losses and benefits, insurers.
+    ClaimsAndBenefits { Flow, Money, pine: None, concepts: [
+        gaap("PolicyholderBenefitsAndClaimsIncurredNet"),
+        gaap("BenefitsLossesAndExpenses"),
+    ] }
+
+    /// Total assets.
+    TotalAssets { Balance, Money, pine: Some("TOTAL_ASSETS"), concepts: [
+        gaap("Assets"),
+        ifrs("Assets"),
+    ] }
+    /// Cash and cash equivalents.
+    Cash { Balance, Money, pine: Some("CASH_N_EQUIVALENTS"), concepts: [
+        gaap("CashAndCashEquivalentsAtCarryingValue"),
+        gaap("CashAndDueFromBanks"),
+        ifrs("CashAndCashEquivalents"),
+    ] }
+    /// Trade receivables, net.
+    Receivables { Balance, Money, pine: Some("ACCOUNTS_RECEIVABLES_NET"), concepts: [
+        gaap("AccountsReceivableNetCurrent"),
+        gaap("ReceivablesNetCurrent"),
+        ifrs("TradeAndOtherCurrentReceivables"),
+    ] }
+    /// Inventory.
+    Inventory { Balance, Money, pine: Some("TOTAL_INVENTORY"), concepts: [
+        gaap("InventoryNet"),
+        ifrs("Inventories"),
+    ] }
+    /// Current assets.
+    CurrentAssets { Balance, Money, pine: Some("TOTAL_CURRENT_ASSETS"), concepts: [
+        gaap("AssetsCurrent"),
+        ifrs("CurrentAssets"),
+    ] }
+    /// Assets that are not current.
+    NonCurrentAssets { Balance, Money, pine: Some("TOTAL_NON_CURRENT_ASSETS"), concepts: [
+        gaap("AssetsNoncurrent"),
+        ifrs("NoncurrentAssets"),
+    ], formula: Difference(&[Self::TotalAssets, Self::CurrentAssets]) }
+    /// Loans, net, banks.
+    Loans { Balance, Money, pine: None, concepts: [
+        gaap("FinancingReceivableExcludingAccruedInterestAfterAllowanceForCreditLoss"),
+        gaap("LoansAndLeasesReceivableNetReportedAmount"),
+    ] }
+    /// Deposits, banks.
+    Deposits { Balance, Money, pine: None, concepts: [
+        gaap("Deposits"),
+    ] }
+    /// Total liabilities.
+    TotalLiabilities { Balance, Money, pine: Some("TOTAL_LIABILITIES"), concepts: [
+        gaap("Liabilities"),
+        ifrs("Liabilities"),
+    ] }
+    /// Current liabilities.
+    CurrentLiabilities { Balance, Money, pine: Some("TOTAL_CURRENT_LIABILITIES"), concepts: [
+        gaap("LiabilitiesCurrent"),
+        ifrs("CurrentLiabilities"),
+    ] }
+    /// Debt due within a year, current portion of long-term debt included.
+    ShortTermDebt { Balance, Money, pine: Some("SHORT_TERM_DEBT"), concepts: [
+        gaap("DebtCurrent"),
+        ifrs("CurrentBorrowings"),
+    ] }
+    /// Debt due after a year.
+    LongTermDebt { Balance, Money, pine: Some("LONG_TERM_DEBT"), concepts: [
+        gaap("LongTermDebtNoncurrent"),
+        gaap("LongTermDebtAndCapitalLeaseObligations"),
+        ifrs("NoncurrentPortionOfNoncurrentBorrowings"),
+        ifrs("LongtermBorrowings"),
+    ] }
+    /// Short-term plus long-term debt.
+    TotalDebt { Balance, Money, pine: Some("TOTAL_DEBT"), concepts: [],
+        formula: Sum(&[Self::ShortTermDebt, Self::LongTermDebt]) }
+    /// Shareholders' equity.
+    Equity { Balance, Money, pine: Some("SHRHLDRS_EQUITY"), concepts: [
+        gaap("StockholdersEquity"),
+        ifrs("EquityAttributableToOwnersOfParent"),
+        ifrs("Equity"),
+    ] }
+    /// Retained earnings.
+    RetainedEarnings { Balance, Money, pine: Some("RETAINED_EARNINGS"), concepts: [
+        gaap("RetainedEarningsAccumulatedDeficit"),
+        ifrs("RetainedEarnings"),
+    ] }
+    /// Common shares outstanding.
+    SharesOutstanding { Balance, Shares, pine: Some("TOTAL_SHARES_OUTSTANDING"), concepts: [
+        gaap("CommonStockSharesOutstanding"),
+        ("dei", "EntityCommonStockSharesOutstanding"),
+        ifrs("NumberOfSharesOutstanding"),
+    ] }
+
+    /// Cash from operating activities.
+    OperatingCashFlow { Flow, Money, pine: Some("CASH_F_OPERATING_ACTIVITIES"), concepts: [
+        gaap("NetCashProvidedByUsedInOperatingActivities"),
+        ifrs("CashFlowsFromUsedInOperatingActivities"),
+    ] }
+    /// Cash from investing activities.
+    InvestingCashFlow { Flow, Money, pine: Some("CASH_F_INVESTING_ACTIVITIES"), concepts: [
+        gaap("NetCashProvidedByUsedInInvestingActivities"),
+        ifrs("CashFlowsFromUsedInInvestingActivities"),
+    ] }
+    /// Cash from financing activities.
+    FinancingCashFlow { Flow, Money, pine: Some("CASH_F_FINANCING_ACTIVITIES"), concepts: [
+        gaap("NetCashProvidedByUsedInFinancingActivities"),
+        ifrs("CashFlowsFromUsedInFinancingActivities"),
+    ] }
+    /// Payments for property, plant and equipment, as a positive amount paid.
+    CapitalExpenditure { Flow, Money, pine: Some("CAPITAL_EXPENDITURES"), concepts: [
+        gaap("PaymentsToAcquirePropertyPlantAndEquipment"),
+        gaap("PaymentsToAcquireProductiveAssets"),
+        ifrs("PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities"),
+    ] }
+    /// Operating cash flow less capital expenditure.
+    FreeCashFlow { Flow, Money, pine: Some("FREE_CASH_FLOW"), concepts: [],
+        formula: Difference(&[Self::OperatingCashFlow, Self::CapitalExpenditure]) }
+    /// Dividends paid, as a positive amount paid.
+    DividendsPaid { Flow, Money, pine: Some("TOTAL_CASH_DIVIDENDS_PAID"), concepts: [
+        gaap("PaymentsOfDividends"),
+        gaap("PaymentsOfDividendsCommonStock"),
+        ifrs("DividendsPaidClassifiedAsFinancingActivities"),
+    ] }
+    /// Shares bought back, as a positive amount paid.
+    ShareRepurchases { Flow, Money, pine: Some("PURCHASE_OF_STOCK"), concepts: [
+        gaap("PaymentsForRepurchaseOfCommonStock"),
+        ifrs("PaymentsToAcquireOrRedeemEntitysShares"),
+    ] }
+    /// Change in cash over the period.
+    NetChangeInCash { Flow, Money, pine: None, concepts: [
+        gaap("CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalentsPeriodIncreaseDecreaseIncludingExchangeRateEffect"),
+        gaap("CashAndCashEquivalentsPeriodIncreaseDecrease"),
+        ifrs("IncreaseDecreaseInCashAndCashEquivalents"),
+    ] }
+}
+
+impl MetricId {
+    /// How it behaves over time.
+    pub fn kind(self) -> MetricKind {
+        self.definition().kind
+    }
+
+    /// What it is counted in.
+    pub fn unit(self) -> MetricUnit {
+        self.definition().unit
+    }
+
+    /// The identifier `request.financial` uses, if Pine has one.
+    pub fn pine_id(self) -> Option<&'static str> {
+        self.definition().pine
+    }
+
+    /// The metric of a Pine identifier.
+    pub fn from_pine_id(id: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|metric| metric.pine_id() == Some(id))
+    }
+}
+
+/// Every concept any metric reads: the only facts worth keeping.
+pub(super) fn concepts() -> impl Iterator<Item = Concept> {
+    MetricId::ALL
+        .iter()
+        .flat_map(|metric| metric.definition().concepts.iter().copied())
+}

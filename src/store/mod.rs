@@ -11,7 +11,7 @@ use std::time::Duration;
 
 const FILE: &str = "fundamentals.sqlite";
 /// Raise when a stored body changes meaning or shape.
-const VERSION: i64 = 2;
+const VERSION: i64 = 3;
 
 /// Which dataset a row holds.
 #[derive(Clone, Copy, Debug)]
@@ -20,6 +20,8 @@ pub(crate) enum Table {
     Actions,
     /// A security's company and filings.
     Filings,
+    /// A security's XBRL facts.
+    Facts,
     /// EDGAR's whole ticker list, under [`EVERYTHING`].
     Tickers,
 }
@@ -32,6 +34,7 @@ impl Table {
         match self {
             Self::Actions => "actions",
             Self::Filings => "filings",
+            Self::Facts => "facts",
             Self::Tickers => "tickers",
         }
     }

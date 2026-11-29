@@ -9,7 +9,7 @@ use super::Filing;
 use crate::Day;
 
 /// The reports that close a period, as first filed.
-const PERIODIC: &[&str] = &["10-Q", "10-K", "20-F", "40-F"];
+pub(super) const PERIODIC: &[&str] = &["10-Q", "10-K", "20-F", "40-F"];
 const ANNUAL: &[&str] = &["10-K", "20-F", "40-F"];
 const RESULTS_ITEM: &str = "2.02";
 

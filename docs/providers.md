@@ -65,6 +65,37 @@ The 10-Q or 10-K filing date is not the announcement. The announcement is the la
 known, and it must be shown as a filing. Not handled: foreign filers announcing by 6-K, and an 8-K
 2.02 that is not about a period's results.
 
+## Company facts
+
+`data.sec.gov/api/xbrl/companyfacts/CIK##########.json`, up to 96 MiB. Only the concepts the
+registry reads are kept (`src/financials/metric.rs`). A 404 is a registrant without XBRL.
+Fresh for 24 hours; again when a newer 10-Q/10-K/20-F/40-F appears in the filings, and every
+15 minutes while its figures are not in them yet.
+
+Seen in a live answer: the same figure appears once per filing that states it; `fy` and `fp`
+describe the filing, not the fact; 10-Qs give quarters and year-to-date figures, cash flows only
+year to date; there is no fourth quarter.
+
+### Normalization
+
+- A period is classed by its length: quarter 75–120 days (12 to 16 weeks), half 160–205, year
+  340–385. `fy`, `fp` and `frame` are ignored.
+- A fiscal year is named for the calendar year it ends in. Fiscal years come from annual reports;
+  a period not yet closed by one belongs to the year after the last.
+- Per period, the first concept of a metric's list that has it wins; later ones only fill gaps.
+- Quarters missing from the filings are differences of year-to-date figures of one fiscal year;
+  the second half is the year less the first. Per-share figures derived so are marked
+  approximate; weighted share counts are never derived; balances are never differenced or summed.
+- Trailing twelve months are four consecutive quarters, else nothing.
+- The first and the latest statement of each period are both kept, each with when it became public
+  (the filing's acceptance; the end of the filing day when the filing is not listed).
+- A formula (gross profit, EBITDA, total debt, free cash flow) needs every input of the same
+  period.
+- A cover page's share count belongs to the period its report covers.
+
+Not handled: segment (dimensional) facts, a company's own extension concepts, share counts by
+class, and figures only in exhibits.
+
 ## Cache
 
 One SQLite file, `fundamentals.sqlite`, in the directory the application names. It holds only what

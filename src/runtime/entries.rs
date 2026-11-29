@@ -1,7 +1,7 @@
 //! What is held in memory per dataset and which is due. No clocks, threads or I/O.
 
 use super::{Dataset, Part, Priority, Slot, Snapshot};
-use crate::{CompanyFilings, CorporateActions, Error, Symbol};
+use crate::{CompanyFacts, CompanyFilings, CorporateActions, Error, Symbol};
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -24,6 +24,7 @@ pub(super) type Key = (Symbol, Part);
 pub(super) enum Payload {
     Actions(Dataset<CorporateActions>),
     Filings(Dataset<CompanyFilings>),
+    Facts(Dataset<CompanyFacts>),
 }
 
 /// A dataset to work on, claimed by one worker.
@@ -150,15 +151,33 @@ impl Entries {
             actions: entry(Part::Actions).map_or_else(Slot::default, |entry| {
                 entry.slot(|data| match data {
                     Payload::Actions(dataset) => Some(dataset.clone()),
-                    Payload::Filings(_) => None,
+                    _ => None,
                 })
             }),
             filings: entry(Part::Filings).map_or_else(Slot::default, |entry| {
                 entry.slot(|data| match data {
                     Payload::Filings(dataset) => Some(dataset.clone()),
-                    Payload::Actions(_) => None,
+                    _ => None,
                 })
             }),
+            facts: entry(Part::Facts).map_or_else(Slot::default, |entry| {
+                entry.slot(|data| match data {
+                    Payload::Facts(dataset) => Some(dataset.clone()),
+                    _ => None,
+                })
+            }),
+        }
+    }
+
+    /// Facts held without the figures of the filing `accession` are due again, once they are
+    /// older than `age_ms`.
+    pub(super) fn hurry_facts(&mut self, symbol: &Symbol, accession: &str, age_ms: i64, now: i64) {
+        if let Some(entry) = self.map.get_mut(&(symbol.clone(), Part::Facts))
+            && let Some(Payload::Facts(held)) = &entry.data
+            && now - held.fetched_at_ms >= age_ms
+            && !held.value.includes(accession)
+        {
+            entry.due_ms = entry.due_ms.min(now);
         }
     }
 
