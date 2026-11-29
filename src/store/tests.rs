@@ -15,6 +15,8 @@ fn a_row_survives_reopening_and_clearing_removes_the_file() {
     store
         .write(SECURITY, Table::Actions, 7, &vec![1_u32, 2])
         .expect("write");
+    // As the application does, one store at a time: Windows keeps a file another holds open.
+    drop(store);
     let mut reopened = Store::new(directory.path().to_owned());
     assert_eq!(read(&mut reopened), Some((7, vec![1, 2])));
     reopened.clear().expect("clear");
