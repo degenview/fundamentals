@@ -140,6 +140,17 @@ give, or stated only in notes. Seen there:
 - Disney tags its total segment operating income as operating income.
 - Ford, Realty Income, Tesla and others state debt under concepts not read: no total debt.
 
+Also checked on 2026-11-30: consistency of the figures of 160 companies (balance sheets adding
+up, quarters adding up to years, earnings per share times shares against net income). What is left
+is the filers' own: a full year tagged as a quarter (HF Sinclair), tags off by a factor
+(Bruker's share counts), and:
+
+- About one in five companies with operating income has no depreciation figure read, so no
+  EBITDA: it is stated as separate depreciation and amortization lines, which are not added up
+  here, since a line missed would understate it without saying so.
+- Several banks (HSBC, Santander, UBS and others) state no revenue under a concept read.
+- Foreign companies traded over the counter and not filing XBRL have no figures at all.
+
 ## Ratios and valuation
 
 - Ratio metrics (`MetricId` with a `Quotient` formula) are worked out per period from figures of
