@@ -28,6 +28,8 @@ pub struct DividendSummary {
     pub by_year: Vec<(i32, f64)>,
     /// The last complete year's total against the one before, as a fraction.
     pub growth: Option<f64>,
+    /// The latest regular cash dividend that has gone ex, as it was paid.
+    pub last: Option<Dividend>,
     /// The next dividend announced, of any kind.
     pub next: Option<Dividend>,
 }
@@ -99,6 +101,12 @@ impl CorporateActions {
             last_year: recent.iter().sum(),
             frequency,
             growth,
+            last: self
+                .dividends
+                .iter()
+                .rev()
+                .find(|d| d.ex_date <= today && regular(d, &self.splits, today).is_some())
+                .cloned(),
             next: self.dividends.iter().find(|d| d.ex_date > today).cloned(),
             by_year,
         }
@@ -155,5 +163,9 @@ mod tests {
         assert_eq!(summary.frequency, Some(Frequency::SemiAnnual));
         assert!((summary.last_year - 2.3).abs() < 1e-9);
         assert_eq!(summary.next.expect("announced").ex_date, day("2025-09-01"));
+        assert_eq!(summary.last.expect("paid").ex_date, day("2025-03-01"));
+        // A special dividend is not the last regular one.
+        let after_special = actions.dividend_summary(day("2024-06-01"));
+        assert_eq!(after_special.last.expect("paid").ex_date, day("2024-03-01"));
     }
 }

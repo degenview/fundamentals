@@ -430,6 +430,9 @@ metrics! {
     /// Total debt over total assets.
     DebtToAssets { Ratio, Times, pine: Some("DEBT_TO_ASSET"), concepts: [],
         formula: times(&[Self::TotalDebt], &[], Self::TotalAssets) }
+    /// Total liabilities as a share of total assets.
+    LiabilitiesToAssets { Ratio, Percent, pine: None, concepts: [],
+        formula: percent(&[Self::TotalLiabilities], Self::TotalAssets) }
     /// Revenue over average assets, twelve months.
     AssetTurnover { Ratio, Times, pine: Some("ASSET_TURNOVER"), concepts: [],
         formula: Formula::Quotient {
