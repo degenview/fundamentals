@@ -94,6 +94,14 @@ year to date; there is no fourth quarter.
   short-term borrowings or commercial paper) is the sum of the parts reported; a part under a
   concept the registry does not read is missing from it.
 - A cover page's share count belongs to the period its report covers.
+- A registrant with no annual report yet (new to the market, or newly reorganised, as Exxon was
+  in 2026) takes its fiscal years from where its quarterly reports' year-to-date figures start.
+  A predecessor's figures, under another CIK, are not joined to it.
+- Equity and liabilities a balance sheet does not state are worked out from its totals, equity
+  from the figure that includes others' share less that share.
+
+The feed itself can be behind: on 2026-11-29 it lacked NextEra's two latest 10-Qs and Toyota's and
+TSMC's latest 20-F. `CompanyFacts::missing_report` names the report not reached.
 
 Not handled: segment (dimensional) facts, a company's own extension concepts, share counts by
 class, and figures only in exhibits.
@@ -117,6 +125,15 @@ with the filings' own statement pages. Known differences:
 - SAP's cover share count includes treasury shares, so its book value per share is understated.
 - Microsoft states no single depreciation and amortization figure, so no EBITDA is given.
 - No Berkshire share count, earnings per share or market value: they are stated by class only.
+
+Also checked on 2026-11-29: 40 more companies, 811 figures of their newest filings looked up
+on the filings' statement pages. What was not there was either worked out from totals the pages do
+give, or stated only in notes. Seen there:
+
+- GE is not resolved when Alpaca's name for it is "GE Aerospace" (the SEC's is General Electric
+  Co); the name used was assumed, not read from Alpaca.
+- Disney tags its total segment operating income as operating income.
+- Ford, Realty Income, Tesla and others state debt under concepts not read: no total debt.
 
 ## Ratios and valuation
 

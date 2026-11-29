@@ -13,7 +13,7 @@
 //! statement and the latest are kept, with when each became public.
 
 use super::facts::{CompanyFacts, Fact};
-use super::metric::{Formula, MetricId, MetricKind, MetricUnit};
+use super::metric::{Formula, MetricId, MetricKind, MetricUnit, Term};
 use crate::Day;
 use std::collections::HashMap;
 use std::collections::{BTreeMap, BTreeSet};
@@ -207,20 +207,64 @@ fn derive_parts(periods: &mut Periods, kind: MetricKind) {
     }
 }
 
-/// The fiscal years the company's facts show, as `(start, end)`, oldest first.
+/// Where a company's periods lie.
+#[derive(Clone, Debug)]
+pub(super) struct Calendar {
+    /// The fiscal years, as `(start, end)`, oldest first.
+    years: Vec<(Day, Day)>,
+    /// The end of the newest period any figure is reported for. Balances alone do not say it:
+    /// a cover page's share count is dated after the period.
+    pub(super) newest: Option<Day>,
+}
+
+fn read_calendar(facts: &CompanyFacts) -> Calendar {
+    Calendar {
+        years: fiscal_years(facts),
+        newest: facts
+            .concepts
+            .iter()
+            .flat_map(|concept| &concept.facts)
+            .filter(|fact| fact.start.is_some())
+            .map(|fact| fact.end)
+            .max(),
+    }
+}
+
+/// The fiscal years the company's facts show, as `(start, end)`, oldest first. A registrant
+/// with no annual report yet (new to the market, or newly reorganised) has none to go by: its
+/// years are taken to start where its quarterly reports' year-to-date figures do.
 fn fiscal_years(facts: &CompanyFacts) -> Vec<(Day, Day)> {
-    let mut years = BTreeMap::new();
-    for concept in &facts.concepts {
-        for fact in &concept.facts {
-            let Some(start) = fact.start else { continue };
-            // A 10-Q may state a trailing year; only annual reports say where fiscal years end.
-            let annual = ["10-K", "20-F", "40-F"]
-                .iter()
-                .any(|form| fact.form.starts_with(form));
-            if annual && YEAR.contains(&length(start, fact.end)) {
-                years.insert(fact.end, start);
+    let filed = |forms: &[&str], fact: &Fact| forms.iter().any(|form| fact.form.starts_with(form));
+    let flows = || {
+        facts
+            .concepts
+            .iter()
+            .flat_map(|concept| &concept.facts)
+            .filter_map(|fact| Some((fact.start?, fact)))
+    };
+    // A 10-Q may state a trailing year; only annual reports say where fiscal years end.
+    let mut years: BTreeMap<Day, Day> = flows()
+        .filter(|(start, fact)| {
+            filed(&["10-K", "20-F", "40-F"], fact) && YEAR.contains(&length(*start, fact.end))
+        })
+        .map(|(start, fact)| (fact.end, start))
+        .collect();
+    if years.is_empty() {
+        // Each filing's longest year-to-date figure of a period starts a fiscal year.
+        let mut longest: HashMap<(&str, i32), Day> = HashMap::new();
+        for (start, fact) in flows() {
+            if filed(&["10-Q"], fact) && length(start, fact.end) <= *NINE_MONTHS.end() {
+                let year_of_end = fact.end.ymd().0;
+                let found = longest
+                    .entry((fact.accession.as_str(), year_of_end))
+                    .or_insert(start);
+                *found = (*found).min(start);
             }
         }
+        years = longest
+            .into_values()
+            .map(|start| (start.plus(364), start))
+            .collect();
     }
     years.into_iter().map(|(end, start)| (start, end)).collect()
 }
@@ -266,10 +310,10 @@ impl CompanyFacts {
             return self.quotient(&quotient, kind);
         }
         let balance = definition.kind == MetricKind::Balance;
-        let years = fiscal_years(self);
+        let years = &self.calendar().years;
         let periods = self.periods(metric);
         let observation = |&(start, end): &(Day, Day), value: &Value, parts: u8| {
-            let (fiscal_year, year_start) = fiscal_year(&years, end)?;
+            let (fiscal_year, year_start) = fiscal_year(years, end)?;
             Some(Observation {
                 start,
                 end,
@@ -345,20 +389,13 @@ impl CompanyFacts {
     /// ratio that has no twelve months. A figure the filer stopped reporting is not one: none is
     /// given rather than one from years ago.
     pub fn latest(&self, metric: MetricId) -> Option<Observation> {
-        let newest = self.newest_period_end()?;
+        let newest = self.calendar().newest?;
         self.most_recent(metric)
             .filter(|found| newest.epoch_days() - found.end.epoch_days() <= CURRENT_DAYS)
     }
 
-    /// The end of the newest period any figure is reported for. Balances alone do not say it:
-    /// a cover page's share count is dated after the period.
-    fn newest_period_end(&self) -> Option<Day> {
-        self.concepts
-            .iter()
-            .flat_map(|concept| &concept.facts)
-            .filter(|fact| fact.start.is_some())
-            .map(|fact| fact.end)
-            .max()
+    pub(super) fn calendar(&self) -> &Calendar {
+        self.calendar.get_or_init(|| read_calendar(self))
     }
 
     /// [`Self::latest`], however old.
@@ -545,45 +582,58 @@ impl CompanyFacts {
             .collect()
     }
 
-    /// Fills the balances left out from the parts reported of them (see [`Formula::Parts`]).
-    fn add_parts(&self, parts: &[&[(&str, &str)]], periods: &mut Periods) {
+    /// Fills the balances left out from other balances (see [`Formula::Balance`]).
+    fn balance(&self, terms: &[Term], periods: &mut Periods) {
         let Some(currency) = &self.currency else {
             return;
         };
-        let reported: Vec<Periods> = parts
+        let reported: Vec<Periods> = terms
             .iter()
-            .map(|alternatives| {
-                let mut part = Periods::new();
-                for &(taxonomy, tag) in *alternatives {
+            .map(|term| {
+                let mut found = Periods::new();
+                for &(taxonomy, tag) in term.concepts {
                     let facts = self.facts_of(taxonomy, tag, currency);
-                    for (key, value) in stated(facts, &format!("{taxonomy}:{tag}"), true) {
-                        part.entry(key).or_insert(value);
+                    for (date, value) in stated(facts, &format!("{taxonomy}:{tag}"), true) {
+                        found.entry(date).or_insert(value);
                     }
                 }
-                part
+                found
             })
             .collect();
-        let dates: BTreeSet<(Day, Day)> = reported.iter().flat_map(|p| p.keys().copied()).collect();
+        let dates: BTreeSet<(Day, Day)> = reported.iter().flat_map(|r| r.keys().copied()).collect();
         for date in dates {
-            if periods.contains_key(&date) {
+            let complete = terms
+                .iter()
+                .zip(&reported)
+                .all(|(term, found)| !term.required || found.contains_key(&date));
+            if !complete || periods.contains_key(&date) {
                 continue;
             }
-            let mut found = reported.iter().filter_map(|part| part.get(&date));
-            let Some(mut total) = found.next().cloned() else {
+            let mut total: Option<Value> = None;
+            for (term, found) in terms.iter().zip(&reported) {
+                let Some(value) = found.get(&date) else {
+                    continue;
+                };
+                let signed = |reported: &Reported| term.sign * reported.value;
+                total = Some(match total {
+                    None => {
+                        let mut value = value.clone();
+                        value.first.value = signed(&value.first);
+                        value.latest.value = signed(&value.latest);
+                        value
+                    }
+                    Some(mut total) => {
+                        let first = total.first.value + signed(&value.first);
+                        let latest = total.latest.value + signed(&value.latest);
+                        total.first = combine(&total.first, &value.first, first);
+                        total.latest = combine(&total.latest, &value.latest, latest);
+                        total
+                    }
+                });
+            }
+            let Some(mut total) = total else {
                 continue;
             };
-            for other in found {
-                total.first = combine(
-                    &total.first,
-                    &other.first,
-                    total.first.value + other.first.value,
-                );
-                total.latest = combine(
-                    &total.latest,
-                    &other.latest,
-                    total.latest.value + other.latest.value,
-                );
-            }
             total.derived = true;
             total.concept = None;
             periods.insert(date, total);
@@ -593,7 +643,7 @@ impl CompanyFacts {
     /// Fills periods the concepts left out from figures of the same period.
     fn apply(&self, formula: Formula, periods: &mut Periods) {
         let (inputs, sum) = match formula {
-            Formula::Parts(parts) => return self.add_parts(parts, periods),
+            Formula::Balance(terms) => return self.balance(terms, periods),
             Formula::Sum(inputs) => (inputs, true),
             Formula::Difference(inputs) => (inputs, false),
             // Ratios are worked out from whole series, see `quotient`.

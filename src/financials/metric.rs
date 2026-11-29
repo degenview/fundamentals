@@ -44,10 +44,8 @@ pub(super) enum Formula {
     Difference(&'static [MetricId]),
     /// All added.
     Sum(&'static [MetricId]),
-    /// A balance filers state in parts rather than as one figure. Each part is its first
-    /// reported concept, so alternatives that overlap are not both counted; the parts that are
-    /// reported are added.
-    Parts(&'static [&'static [Concept]]),
+    /// A balance some filers do not state, worked out from others of the same date.
+    Balance(&'static [Term]),
     /// `numerator / denominator × scale`. None where the denominator is zero or negative:
     /// the ratio would not mean what its name says.
     Quotient {
@@ -137,11 +135,66 @@ macro_rules! metrics {
     (@formula $formula:expr) => { Some($formula) };
 }
 
+/// One term of a [`Formula::Balance`]: the first of its concepts a date has, so concepts that
+/// overlap are not both counted.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Term {
+    /// 1 to add it, -1 to take it away.
+    pub sign: f64,
+    /// Without it there is no figure. Of the terms that are not, any may be missing.
+    pub required: bool,
+    pub concepts: &'static [Concept],
+}
+
+const fn term(sign: f64, required: bool, concepts: &'static [Concept]) -> Term {
+    Term {
+        sign,
+        required,
+        concepts,
+    }
+}
+
+/// Equity with the share of subsidiaries that others own.
+const EQUITY_WITH_NCI: &str =
+    "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest";
+
 /// What short-term debt is made of where it is not stated as one figure.
-const SHORT_TERM_DEBT: &[&[Concept]] = &[
-    &[gaap("LongTermDebtCurrent")],
+const SHORT_TERM_DEBT: &[Term] = &[
+    term(1.0, false, &[gaap("LongTermDebtCurrent")]),
     // Commercial paper is one of the short-term borrowings.
-    &[gaap("ShortTermBorrowings"), gaap("CommercialPaper")],
+    term(
+        1.0,
+        false,
+        &[gaap("ShortTermBorrowings"), gaap("CommercialPaper")],
+    ),
+];
+
+/// The owners' equity where only the total with others' share is stated.
+const EQUITY: &[Term] = &[
+    term(1.0, true, &[gaap(EQUITY_WITH_NCI)]),
+    term(-1.0, false, &[gaap("MinorityInterest")]),
+];
+
+/// Liabilities where the balance sheet states only its totals: everything on that side that is
+/// neither equity nor between the two.
+const LIABILITIES: &[Term] = &[
+    term(1.0, true, &[gaap("LiabilitiesAndStockholdersEquity")]),
+    term(
+        -1.0,
+        true,
+        &[gaap(EQUITY_WITH_NCI), gaap("StockholdersEquity")],
+    ),
+    term(
+        -1.0,
+        false,
+        &[
+            gaap(
+                "TemporaryEquityCarryingAmountIncludingPortionAttributableToNoncontrollingInterests",
+            ),
+            gaap("RedeemableNoncontrollingInterestEquityCarryingAmount"),
+            gaap("TemporaryEquityCarryingAmountAttributableToParent"),
+        ],
+    ),
 ];
 
 const fn gaap(tag: &'static str) -> Concept {
@@ -151,7 +204,7 @@ const fn ifrs(tag: &'static str) -> Concept {
     ("ifrs-full", tag)
 }
 
-use Formula::{Difference, Parts, Sum};
+use Formula::{Balance, Difference, Sum};
 
 metrics! {
     /// Total revenue.
@@ -159,6 +212,8 @@ metrics! {
         gaap("Revenues"),
         // A bank's total, which several state under no other concept.
         gaap("RevenuesNetOfInterestExpense"),
+        // A utility's total; what it tags as revenue from customers is only part, in a note.
+        gaap("RegulatedAndUnregulatedOperatingRevenue"),
         gaap("RevenueFromContractWithCustomerExcludingAssessedTax"),
         gaap("RevenueFromContractWithCustomerIncludingAssessedTax"),
         gaap("SalesRevenueNet"),
@@ -285,6 +340,8 @@ metrics! {
         gaap("CashAndDueFromBanks"),
         gaap("Cash"),
         ifrs("CashAndCashEquivalents"),
+        // Some state cash only together with what is restricted.
+        gaap("CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents"),
     ] }
     /// Trade receivables, net.
     Receivables { Balance, Money, pine: Some("ACCOUNTS_RECEIVABLES_NET"), concepts: [
@@ -320,7 +377,7 @@ metrics! {
     TotalLiabilities { Balance, Money, pine: Some("TOTAL_LIABILITIES"), concepts: [
         gaap("Liabilities"),
         ifrs("Liabilities"),
-    ] }
+    ], formula: Balance(LIABILITIES) }
     /// Current liabilities.
     CurrentLiabilities { Balance, Money, pine: Some("TOTAL_CURRENT_LIABILITIES"), concepts: [
         gaap("LiabilitiesCurrent"),
@@ -331,7 +388,7 @@ metrics! {
         gaap("DebtCurrent"),
         ifrs("CurrentBorrowingsAndCurrentPortionOfNoncurrentBorrowings"),
         ifrs("CurrentBorrowings"),
-    ], formula: Parts(SHORT_TERM_DEBT) }
+    ], formula: Balance(SHORT_TERM_DEBT) }
     /// Debt due after a year.
     LongTermDebt { Balance, Money, pine: Some("LONG_TERM_DEBT"), concepts: [
         gaap("LongTermDebtNoncurrent"),
@@ -347,7 +404,7 @@ metrics! {
         gaap("StockholdersEquity"),
         ifrs("EquityAttributableToOwnersOfParent"),
         ifrs("Equity"),
-    ] }
+    ], formula: Balance(EQUITY) }
     /// Retained earnings.
     RetainedEarnings { Balance, Money, pine: Some("RETAINED_EARNINGS"), concepts: [
         gaap("RetainedEarningsAccumulatedDeficit"),
@@ -489,11 +546,11 @@ impl MetricId {
 pub(super) fn concepts() -> impl Iterator<Item = Concept> {
     MetricId::ALL.iter().flat_map(|metric| {
         let definition = metric.definition();
-        let parts = match definition.formula {
-            Some(Formula::Parts(parts)) => parts,
+        let terms = match definition.formula {
+            Some(Formula::Balance(terms)) => terms,
             _ => &[],
         };
-        let of_parts = parts.iter().flat_map(|part| part.iter());
-        definition.concepts.iter().chain(of_parts).copied()
+        let of_terms = terms.iter().flat_map(|term| term.concepts);
+        definition.concepts.iter().chain(of_terms).copied()
     })
 }

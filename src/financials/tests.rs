@@ -1,7 +1,7 @@
 //! Fixtures shaped like EDGAR's answers: a company whose fiscal year ends in late September.
 
 use super::*;
-use crate::Filing;
+use crate::{CompanyFilings, Filing};
 use std::fmt::Write;
 
 /// (start, end, value, accession, form, filed)
@@ -511,4 +511,72 @@ fn debt_stated_in_parts_is_added_without_counting_an_overlap_twice() {
     let latest = |metric| facts.latest(metric).map(|o| (o.value(), o.derived));
     assert_eq!(latest(MetricId::ShortTermDebt), Some((13.0, true)));
     assert_eq!(latest(MetricId::TotalDebt), Some((81.0, true)));
+}
+
+#[test]
+fn a_registrant_without_an_annual_report_still_has_quarters() {
+    let facts = facts(&[concept(
+        "NetIncomeLoss",
+        "USD",
+        &[
+            row(Q1, 30.0, "10-Q"),
+            row(Q2, 20.0, "10-Q"),
+            row((Q1.0, Q2.1), 50.0, "10-Q"),
+        ],
+    )]);
+    assert_eq!(
+        values(&facts.series(MetricId::NetIncome, PeriodKind::Quarter)),
+        [(2024, Some(1), 30.0, false), (2024, Some(2), 20.0, false)]
+    );
+}
+
+#[test]
+fn a_balance_sheet_of_totals_still_gives_equity_and_liabilities() {
+    let balance = |tag: &str, value: f64| {
+        concept(
+            tag,
+            "USD",
+            &[("", YEAR.1, value, "k", "10-K", "2024-11-01")],
+        )
+    };
+    let facts = facts(&[
+        net_income(),
+        balance("LiabilitiesAndStockholdersEquity", 1_000.0),
+        balance(
+            "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
+            400.0,
+        ),
+        balance("MinorityInterest", 30.0),
+        balance("RedeemableNoncontrollingInterestEquityCarryingAmount", 5.0),
+    ]);
+    let latest = |metric| facts.latest(metric).map(|o| o.value());
+    assert_eq!(latest(MetricId::Equity), Some(370.0));
+    assert_eq!(latest(MetricId::TotalLiabilities), Some(595.0));
+}
+
+#[test]
+fn a_report_the_figures_do_not_reach_is_named() {
+    let company = |period: &str| CompanyFilings {
+        cik: crate::Cik::new(1),
+        name: "Fixture".into(),
+        industry: None,
+        filings: vec![Filing {
+            accession: "newer".into(),
+            form: "10-Q".into(),
+            filed: "2025-02-01".parse().unwrap(),
+            period: Some(period.parse().unwrap()),
+            accepted_ms: 0,
+            document: String::new(),
+            description: String::new(),
+            items: Vec::new(),
+        }],
+    };
+    // The figures end with the year, 2024-09-28.
+    let facts = facts(&[net_income()]);
+    assert!(facts.missing_report(&company("2024-09-30")).is_none());
+    let behind = company("2024-12-28");
+    assert_eq!(
+        facts.missing_report(&behind).map(|f| f.accession.as_str()),
+        Some("newer")
+    );
 }
