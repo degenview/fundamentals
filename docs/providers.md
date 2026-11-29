@@ -86,6 +86,11 @@ year to date; there is no fourth quarter.
 - Quarters missing from the filings are differences of year-to-date figures of one fiscal year;
   the second half is the year less the first. Per-share figures derived so are marked
   approximate; weighted share counts are never derived; balances are never differenced or summed.
+- Where only one of the two figures has since been restated, both are taken as first stated; if
+  that restatement is over 5% (a business sold or spun off) no difference is taken at all. Nor is
+  one taken between concepts that disagree on the newest period both state.
+- Proxy statements (DEF 14A) are not statements of a figure: their pay tables repeat net income,
+  rounded or in other units.
 - Trailing twelve months are four consecutive quarters, else nothing.
 - The first and the latest statement of each period are both kept, each with when it became public
   (the filing's acceptance; the end of the filing day when the filing is not listed).

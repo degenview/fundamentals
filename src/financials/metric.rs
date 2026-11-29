@@ -178,11 +178,24 @@ const EQUITY: &[Term] = &[
 /// Liabilities where the balance sheet states only its totals: everything on that side that is
 /// neither equity nor between the two.
 const LIABILITIES: &[Term] = &[
-    term(1.0, true, &[gaap("LiabilitiesAndStockholdersEquity")]),
+    term(
+        1.0,
+        true,
+        &[
+            gaap("LiabilitiesAndStockholdersEquity"),
+            ifrs("EquityAndLiabilities"),
+        ],
+    ),
     term(
         -1.0,
         true,
-        &[gaap(EQUITY_WITH_NCI), gaap("StockholdersEquity")],
+        &[
+            gaap(EQUITY_WITH_NCI),
+            gaap("StockholdersEquity"),
+            gaap("PartnersCapitalIncludingPortionAttributableToNoncontrollingInterest"),
+            gaap("PartnersCapital"),
+            ifrs("Equity"),
+        ],
     ),
     term(
         -1.0,
@@ -279,6 +292,8 @@ metrics! {
     NetIncome { Flow, Money, pine: Some("NET_INCOME"), concepts: [
         gaap("NetIncomeLoss"),
         ifrs("ProfitLossAttributableToOwnersOfParent"),
+        // The owners' share, where only the total with others' share is stated otherwise.
+        gaap("NetIncomeLossAvailableToCommonStockholdersBasic"),
         gaap("ProfitLoss"),
         ifrs("ProfitLoss"),
     ] }
@@ -402,6 +417,8 @@ metrics! {
     /// Shareholders' equity.
     Equity { Balance, Money, pine: Some("SHRHLDRS_EQUITY"), concepts: [
         gaap("StockholdersEquity"),
+        // A partnership's.
+        gaap("PartnersCapital"),
         ifrs("EquityAttributableToOwnersOfParent"),
         ifrs("Equity"),
     ], formula: Balance(EQUITY) }
@@ -420,16 +437,19 @@ metrics! {
     /// Cash from operating activities.
     OperatingCashFlow { Flow, Money, pine: Some("CASH_F_OPERATING_ACTIVITIES"), concepts: [
         gaap("NetCashProvidedByUsedInOperatingActivities"),
+        gaap("NetCashProvidedByUsedInOperatingActivitiesContinuingOperations"),
         ifrs("CashFlowsFromUsedInOperatingActivities"),
     ] }
     /// Cash from investing activities.
     InvestingCashFlow { Flow, Money, pine: Some("CASH_F_INVESTING_ACTIVITIES"), concepts: [
         gaap("NetCashProvidedByUsedInInvestingActivities"),
+        gaap("NetCashProvidedByUsedInInvestingActivitiesContinuingOperations"),
         ifrs("CashFlowsFromUsedInInvestingActivities"),
     ] }
     /// Cash from financing activities.
     FinancingCashFlow { Flow, Money, pine: Some("CASH_F_FINANCING_ACTIVITIES"), concepts: [
         gaap("NetCashProvidedByUsedInFinancingActivities"),
+        gaap("NetCashProvidedByUsedInFinancingActivitiesContinuingOperations"),
         ifrs("CashFlowsFromUsedInFinancingActivities"),
     ] }
     /// Payments for property, plant and equipment, as a positive amount paid.

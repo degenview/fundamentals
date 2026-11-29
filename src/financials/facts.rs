@@ -166,6 +166,11 @@ fn read(fact: Stated, accepted: &HashMap<&str, i64>) -> Option<Fact> {
         None => None,
     };
     let end: Day = fact.end.parse().ok()?;
+    // A proxy statement (DEF 14A and its kin) repeats net income in its pay tables, rounded or
+    // in other units: not a statement of the figure.
+    if fact.form.contains("14A") || fact.form.contains("14C") {
+        return None;
+    }
     if !fact.val.is_finite() || start.is_some_and(|start| start > end) {
         return None;
     }

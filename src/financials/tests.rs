@@ -580,3 +580,104 @@ fn a_report_the_figures_do_not_reach_is_named() {
         Some("newer")
     );
 }
+
+#[test]
+fn a_restated_year_less_unrestated_quarters_gives_no_quarter() {
+    // The year is restated a year later; the nine months never are.
+    let mut later = row(YEAR, 60.0, "10-K");
+    later.3 = "k2";
+    later.5 = "2025-11-01";
+    let facts = facts(&[concept(
+        "Revenues",
+        "USD",
+        &[
+            row((Q1.0, Q3.1), 75.0, "10-Q"),
+            row(YEAR, 100.0, "10-K"),
+            later,
+        ],
+    )]);
+    let year = facts.series(MetricId::Revenue, PeriodKind::Year);
+    assert_eq!(year[0].value(), 60.0);
+    let quarters = facts.series(MetricId::Revenue, PeriodKind::Quarter);
+    assert!(
+        quarters.is_empty(),
+        "neither -15 nor a figure on the old basis"
+    );
+}
+
+#[test]
+fn a_proxy_statement_does_not_restate_a_figure() {
+    let mut proxy = row(YEAR, 0.1, "DEF 14A");
+    proxy.3 = "proxy";
+    proxy.5 = "2025-04-01";
+    let facts = facts(&[concept(
+        "NetIncomeLoss",
+        "USD",
+        &[row(YEAR, 100.0, "10-K"), proxy],
+    )]);
+    assert_eq!(
+        facts.series(MetricId::NetIncome, PeriodKind::Year)[0].value(),
+        100.0
+    );
+}
+
+#[test]
+fn quarters_are_not_taken_from_figures_of_another_concept_and_a_zero_yields() {
+    let facts = facts(&[
+        concept("Revenues", "USD", &[row(YEAR, 0.0, "10-K")]),
+        concept(
+            "RevenueFromContractWithCustomerExcludingAssessedTax",
+            "USD",
+            &[row(YEAR, 100.0, "10-K")],
+        ),
+        concept("NetIncomeLoss", "USD", &[row(YEAR, 100.0, "10-K")]),
+        concept("ProfitLoss", "USD", &[row((Q1.0, Q3.1), 90.0, "10-Q")]),
+    ]);
+    assert_eq!(
+        facts.series(MetricId::Revenue, PeriodKind::Year)[0].value(),
+        100.0
+    );
+    assert!(
+        facts
+            .series(MetricId::NetIncome, PeriodKind::Quarter)
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_quarter_is_worked_out_across_two_tags_a_filer_uses_interchangeably() {
+    // As JPMorgan: the year under one revenue tag, the nine months under another, and an
+    // earlier quarter under both with one value.
+    let facts = facts(&[
+        concept(
+            "Revenues",
+            "USD",
+            &[row(Q1, 30.0, "10-Q"), row(YEAR, 100.0, "10-K")],
+        ),
+        concept(
+            "RevenuesNetOfInterestExpense",
+            "USD",
+            &[row(Q1, 30.0, "10-Q"), row((Q1.0, Q3.1), 75.0, "10-Q")],
+        ),
+    ]);
+    let quarters = facts.series(MetricId::Revenue, PeriodKind::Quarter);
+    assert_eq!(quarters.last().map(|q| q.value()), Some(25.0));
+}
+
+#[test]
+fn a_small_restatement_on_one_side_takes_both_as_first_stated() {
+    let mut later = row((Q1.0, Q3.1), 74.0, "10-Q");
+    later.3 = "q3-again";
+    later.5 = "2025-08-01";
+    let facts = facts(&[concept(
+        "Revenues",
+        "USD",
+        &[
+            row((Q1.0, Q3.1), 75.0, "10-Q"),
+            later,
+            row(YEAR, 100.0, "10-K"),
+        ],
+    )]);
+    let quarters = facts.series(MetricId::Revenue, PeriodKind::Quarter);
+    assert_eq!(quarters.last().map(|q| q.value()), Some(25.0), "not 26");
+}

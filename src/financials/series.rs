@@ -15,8 +15,9 @@
 use super::facts::{CompanyFacts, Fact};
 use super::metric::{Formula, MetricId, MetricKind, MetricUnit, Term};
 use crate::Day;
-use std::collections::HashMap;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{HashMap, HashSet};
 
 /// Which periods are wanted.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -77,6 +78,10 @@ impl Observation {
     }
 }
 
+/// The share by which two statements of a figure may differ and still be one figure.
+const ROUNDING: f64 = 0.005;
+/// A restatement beyond this share is taken to be of a differently made up business.
+const OTHER_BUSINESS: f64 = 0.05;
 /// Days a period of each length spans: quarters may be 12 to 16 weeks, years 52 or 53 weeks.
 const QUARTER: std::ops::RangeInclusive<i32> = 75..=120;
 const HALF: std::ops::RangeInclusive<i32> = 160..=205;
@@ -153,26 +158,81 @@ fn combine(a: &Reported, b: &Reported, value: f64) -> Reported {
     }
 }
 
-fn difference(whole: &Value, part: &Value, approximate: bool) -> Value {
-    Value {
-        first: combine(
-            &whole.first,
-            &part.first,
-            whole.first.value - part.first.value,
-        ),
-        latest: combine(
+/// `whole` less `part`. Where only one of them has since been restated, both are taken as first
+/// stated; where that restatement is large (a business sold or spun off, which the neighbouring
+/// periods are restated for) there is no such figure on either basis.
+fn difference(whole: &Value, part: &Value, approximate: bool) -> Option<Value> {
+    let moved = |value: &Value| {
+        (value.latest.value - value.first.value).abs() / value.first.value.abs().max(1.0)
+    };
+    let (of_whole, of_part) = (moved(whole), moved(part));
+    let first = combine(
+        &whole.first,
+        &part.first,
+        whole.first.value - part.first.value,
+    );
+    let latest = if (of_whole > ROUNDING) == (of_part > ROUNDING) {
+        combine(
             &whole.latest,
             &part.latest,
             whole.latest.value - part.latest.value,
-        ),
+        )
+    } else if of_whole.max(of_part) <= OTHER_BUSINESS {
+        first.clone()
+    } else {
+        return None;
+    };
+    Some(Value {
+        first,
+        latest,
         derived: true,
         approximate: approximate || whole.approximate || part.approximate,
         concept: whole.concept.clone(),
+    })
+}
+
+/// Which concepts of one metric a filer uses for the same thing: those that agree on the newest
+/// period both state. (Older ones may differ where one was since restated.)
+#[derive(Default)]
+struct Synonyms(HashSet<(String, String)>);
+
+impl Synonyms {
+    fn of(stated: &[Periods]) -> Self {
+        let mut pairs = HashSet::new();
+        for (at, a) in stated.iter().enumerate() {
+            for b in &stated[at + 1..] {
+                let newest = a
+                    .iter()
+                    .filter_map(|(key, one)| Some((key.1, one, b.get(key)?)))
+                    .max_by_key(|(end, ..)| *end);
+                let agree = newest.is_some_and(|(_, one, other)| {
+                    (one.latest.value - other.latest.value).abs()
+                        <= ROUNDING * one.latest.value.abs()
+                });
+                if !agree {
+                    continue;
+                }
+                let concept = |periods: &Periods| periods.values().next()?.concept.clone();
+                if let (Some(a), Some(b)) = (concept(a), concept(b)) {
+                    pairs.insert((a.clone(), b.clone()));
+                    pairs.insert((b, a));
+                }
+            }
+        }
+        Self(pairs)
+    }
+
+    /// Whether figures under `a` and `b` count the same thing.
+    fn same(&self, a: &Option<String>, b: &Option<String>) -> bool {
+        a == b
+            || a.clone()
+                .zip(b.clone())
+                .is_some_and(|pair| self.0.contains(&pair))
     }
 }
 
 /// Adds the quarters and halves that year-to-date figures determine.
-fn derive_parts(periods: &mut Periods, kind: MetricKind) {
+fn derive_parts(periods: &mut Periods, kind: MetricKind, synonyms: &Synonyms) {
     let approximate = kind == MetricKind::PerShare;
     // Year-to-date figures share the start of their fiscal year.
     let mut by_start: BTreeMap<Day, Vec<(Day, Value)>> = BTreeMap::new();
@@ -198,9 +258,14 @@ fn derive_parts(periods: &mut Periods, kind: MetricKind) {
                         && HALF.contains(&length(*first_start, *part_end))
                 };
                 let wanted = QUARTER.contains(&rest) || second_half();
-                // A stated figure is never replaced by a derived one.
-                if wanted && !periods.contains_key(&(start, *end)) {
-                    periods.insert((start, *end), difference(whole, part, approximate));
+                // A stated figure is never replaced by a derived one. Figures counting different
+                // things are not taken from one another.
+                if wanted
+                    && synonyms.same(&whole.concept, &part.concept)
+                    && !periods.contains_key(&(start, *end))
+                    && let Some(rest) = difference(whole, part, approximate)
+                {
+                    periods.insert((start, *end), rest);
                 }
             }
         }
@@ -446,6 +511,7 @@ impl CompanyFacts {
             (MetricUnit::Percent | MetricUnit::Times, _) | (_, None) => return Periods::new(),
         };
         let mut periods = Periods::new();
+        let mut by_concept = Vec::new();
         for &(taxonomy, tag) in definition.concepts {
             let facts = self.facts_of(taxonomy, tag, &unit);
             let name = format!("{taxonomy}:{tag}");
@@ -454,13 +520,27 @@ impl CompanyFacts {
             } else {
                 stated(facts, &name, balance)
             };
-            // Per period: an earlier concept wins, a later one fills what it left out.
+            // Per period: an earlier concept wins, a later one fills what it left out. A zero
+            // beside a figure under another concept is a placeholder, not the figure.
+            by_concept.push(found.clone());
             for (key, value) in found {
-                periods.entry(key).or_insert(value);
+                match periods.entry(key) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(value);
+                    }
+                    Entry::Occupied(mut entry)
+                        if definition.kind == MetricKind::Flow
+                            && entry.get().latest.value == 0.0
+                            && value.latest.value != 0.0 =>
+                    {
+                        entry.insert(value);
+                    }
+                    Entry::Occupied(_) => {}
+                }
             }
         }
         if matches!(definition.kind, MetricKind::Flow | MetricKind::PerShare) {
-            derive_parts(&mut periods, definition.kind);
+            derive_parts(&mut periods, definition.kind, &Synonyms::of(&by_concept));
         }
         if let Some(formula) = definition.formula {
             self.apply(formula, &mut periods);
