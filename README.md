@@ -9,7 +9,8 @@ Today, for US-listed securities:
 - **dividends and splits** from Alpaca's corporate actions API,
 - the **SEC company** behind a security, its filings, and **when its results came out**,
 - its **reported figures**, normalized from XBRL into fiscal quarters, halves, years and trailing
-  twelve months, with what was first reported and when.
+  twelve months, with what was first reported and when,
+- **ratios** per period, and **valuation** at a price you pass in.
 
 ```rust,no_run
 use degenview_fundamentals::{
