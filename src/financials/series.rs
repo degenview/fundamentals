@@ -15,6 +15,7 @@
 use super::facts::{CompanyFacts, Fact};
 use super::metric::{Formula, MetricId, MetricKind, MetricUnit};
 use crate::Day;
+use std::collections::HashMap;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Which periods are wanted.
@@ -244,6 +245,23 @@ impl CompanyFacts {
     /// oldest first.
     pub fn series(&self, metric: MetricId, kind: PeriodKind) -> Vec<Observation> {
         let definition = metric.definition();
+        if let Some(Formula::Quotient {
+            numerator,
+            less,
+            denominator,
+            scale,
+            averaged,
+        }) = definition.formula
+        {
+            let quotient = Quotient {
+                numerator,
+                less,
+                denominator,
+                scale,
+                averaged,
+            };
+            return self.quotient(&quotient, kind);
+        }
         let balance = definition.kind == MetricKind::Balance;
         let years = fiscal_years(self);
         let periods = self.periods(metric);
@@ -327,7 +345,8 @@ impl CompanyFacts {
             (MetricUnit::Shares, _) => "shares".to_owned(),
             (MetricUnit::Money, Some(currency)) => currency.clone(),
             (MetricUnit::MoneyPerShare, Some(currency)) => format!("{currency}/shares"),
-            (_, None) => return Periods::new(),
+            // A ratio has no facts of its own (see `quotient`).
+            (MetricUnit::Percent | MetricUnit::Times, _) | (_, None) => return Periods::new(),
         };
         let mut periods = Periods::new();
         for &(taxonomy, tag) in definition.concepts {
@@ -375,11 +394,104 @@ impl CompanyFacts {
         stated(&moved, concept, true)
     }
 
+    /// A ratio's values: from its inputs' own series of `kind`, matched by period end. A
+    /// balance has no trailing twelve months, so the quarter's balance serves them.
+    fn quotient(&self, quotient: &Quotient, kind: PeriodKind) -> Vec<Observation> {
+        let twelve_months = matches!(kind, PeriodKind::Year | PeriodKind::TrailingTwelveMonths);
+        if quotient.averaged && !twelve_months {
+            return Vec::new();
+        }
+        let by_end = |metric: MetricId| -> HashMap<Day, Observation> {
+            let kind = if metric.kind() == MetricKind::Balance
+                && kind == PeriodKind::TrailingTwelveMonths
+            {
+                PeriodKind::Quarter
+            } else {
+                kind
+            };
+            self.series(metric, kind)
+                .into_iter()
+                .map(|observation| (observation.end, observation))
+                .collect()
+        };
+        let numerators: Vec<_> = quotient.numerator.iter().map(|&m| by_end(m)).collect();
+        let less: Vec<_> = quotient.less.iter().map(|&m| by_end(m)).collect();
+        let denominators = by_end(quotient.denominator);
+        // The balance a year before, within the slack of a 52 or 53 week year.
+        let year_before = |end: Day| {
+            denominators
+                .values()
+                .find(|o| YEAR.contains(&length(o.end.plus(1), end)))
+        };
+        let mut ends: Vec<Day> = numerators
+            .first()
+            .map(|first| first.keys().copied().collect())
+            .unwrap_or_default();
+        ends.sort_unstable();
+        ends.into_iter()
+            .filter_map(|end| {
+                let top: Vec<&Observation> = numerators
+                    .iter()
+                    .map(|series| series.get(&end))
+                    .collect::<Option<_>>()?;
+                let taken: Vec<&Observation> = less
+                    .iter()
+                    .map(|series| series.get(&end))
+                    .collect::<Option<_>>()?;
+                let bottom = denominators.get(&end)?;
+                let before = if quotient.averaged {
+                    Some(year_before(end)?)
+                } else {
+                    None
+                };
+                let value = |pick: fn(&Observation) -> &Reported| -> Option<f64> {
+                    let sum =
+                        |list: &[&Observation]| list.iter().map(|o| pick(o).value).sum::<f64>();
+                    let denominator = match before {
+                        Some(before) => (pick(bottom).value + pick(before).value) / 2.0,
+                        None => pick(bottom).value,
+                    };
+                    (denominator > 0.0)
+                        .then(|| (sum(&top) - sum(&taken)) / denominator * quotient.scale)
+                };
+                let inputs: Vec<&Observation> = top
+                    .iter()
+                    .chain(&taken)
+                    .copied()
+                    .chain([bottom])
+                    .chain(before)
+                    .collect();
+                let reported = |pick: fn(&Observation) -> &Reported, value: f64| {
+                    let latest = inputs
+                        .iter()
+                        .map(|o| pick(o))
+                        .max_by_key(|reported| reported.public_ms)?;
+                    Some(Reported {
+                        value,
+                        ..latest.clone()
+                    })
+                };
+                let first = value(|o| &o.first)?;
+                let latest = value(|o| &o.latest)?;
+                Some(Observation {
+                    first: reported(|o| &o.first, first)?,
+                    latest: reported(|o| &o.latest, latest)?,
+                    derived: true,
+                    approximate: inputs.iter().any(|o| o.approximate),
+                    concept: None,
+                    ..(*top.first()?).clone()
+                })
+            })
+            .collect()
+    }
+
     /// Fills periods the concepts left out from figures of the same period.
     fn apply(&self, formula: Formula, periods: &mut Periods) {
         let (inputs, sum) = match formula {
             Formula::Sum(inputs) => (inputs, true),
             Formula::Difference(inputs) => (inputs, false),
+            // Ratios are worked out from whole series, see `quotient`.
+            Formula::Quotient { .. } => return,
         };
         let Some((first, rest)) = inputs.split_first() else {
             return;
@@ -415,6 +527,15 @@ impl CompanyFacts {
             periods.insert(key, value);
         }
     }
+}
+
+/// The parts of [`Formula::Quotient`].
+struct Quotient {
+    numerator: &'static [MetricId],
+    less: &'static [MetricId],
+    denominator: MetricId,
+    scale: f64,
+    averaged: bool,
 }
 
 /// The sum of each run of four consecutive quarters.

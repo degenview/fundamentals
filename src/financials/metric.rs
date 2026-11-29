@@ -18,6 +18,8 @@ pub enum MetricKind {
     PerShare,
     /// A weighted share count over a period: never derived or summed.
     WeightedShares,
+    /// One figure of a period over another. Worked out per period, never derived or summed.
+    Ratio,
 }
 
 /// What a metric is counted in.
@@ -29,6 +31,10 @@ pub enum MetricUnit {
     MoneyPerShare,
     /// A number of shares.
     Shares,
+    /// A share of a whole, in percent: 25 is a quarter.
+    Percent,
+    /// A plain multiple: 1.5 is one and a half times.
+    Times,
 }
 
 /// How a figure without a concept of its own is worked out, from figures of the same period.
@@ -38,6 +44,52 @@ pub(super) enum Formula {
     Difference(&'static [MetricId]),
     /// All added.
     Sum(&'static [MetricId]),
+    /// `numerator / denominator × scale`. None where the denominator is zero or negative:
+    /// the ratio would not mean what its name says.
+    Quotient {
+        numerator: &'static [MetricId],
+        /// Subtracted from the numerator.
+        less: &'static [MetricId],
+        denominator: MetricId,
+        scale: f64,
+        /// The denominator is the mean of the balance at the start and end of the period, as a
+        /// return on it is reckoned. Only for periods of twelve months.
+        averaged: bool,
+    },
+}
+
+const fn percent(numerator: &'static [MetricId], denominator: MetricId) -> Formula {
+    Formula::Quotient {
+        numerator,
+        less: &[],
+        denominator,
+        scale: 100.0,
+        averaged: false,
+    }
+}
+
+const fn times(
+    numerator: &'static [MetricId],
+    less: &'static [MetricId],
+    denominator: MetricId,
+) -> Formula {
+    Formula::Quotient {
+        numerator,
+        less,
+        denominator,
+        scale: 1.0,
+        averaged: false,
+    }
+}
+
+const fn returned(denominator: MetricId) -> Formula {
+    Formula::Quotient {
+        numerator: &[MetricId::NetIncome],
+        less: &[],
+        denominator,
+        scale: 100.0,
+        averaged: true,
+    }
 }
 
 pub(super) struct Definition {
@@ -334,6 +386,59 @@ metrics! {
         gaap("CashAndCashEquivalentsPeriodIncreaseDecrease"),
         ifrs("IncreaseDecreaseInCashAndCashEquivalents"),
     ] }
+
+    /// Dividends declared per share.
+    DividendsPerShare { PerShare, MoneyPerShare, pine: Some("DPS_COMMON_STOCK_PRIM_ISSUE"),
+        concepts: [
+            gaap("CommonStockDividendsPerShareDeclared"),
+            gaap("CommonStockDividendsPerShareCashPaid"),
+            ifrs("DividendsPaidOrdinarySharesPerShare"),
+        ] }
+    /// Shareholders' equity per share outstanding.
+    BookValuePerShare { Ratio, MoneyPerShare, pine: Some("BOOK_VALUE_PER_SHARE"), concepts: [],
+        formula: times(&[Self::Equity], &[], Self::SharesOutstanding) }
+    /// EBITDA as a share of revenue.
+    EbitdaMargin { Ratio, Percent, pine: Some("EBITDA_MARGIN"), concepts: [],
+        formula: percent(&[Self::Ebitda], Self::Revenue) }
+    /// Gross profit as a share of revenue.
+    GrossMargin { Ratio, Percent, pine: Some("GROSS_MARGIN"), concepts: [],
+        formula: percent(&[Self::GrossProfit], Self::Revenue) }
+    /// Operating income as a share of revenue.
+    OperatingMargin { Ratio, Percent, pine: Some("OPERATING_MARGIN"), concepts: [],
+        formula: percent(&[Self::OperatingIncome], Self::Revenue) }
+    /// Net income as a share of revenue.
+    NetMargin { Ratio, Percent, pine: Some("NET_MARGIN"), concepts: [],
+        formula: percent(&[Self::NetIncome], Self::Revenue) }
+    /// Free cash flow as a share of revenue.
+    FreeCashFlowMargin { Ratio, Percent, pine: Some("FREE_CASH_FLOW_MARGIN"), concepts: [],
+        formula: percent(&[Self::FreeCashFlow], Self::Revenue) }
+    /// Twelve months' net income over average equity.
+    ReturnOnEquity { Ratio, Percent, pine: Some("RETURN_ON_EQUITY"), concepts: [],
+        formula: returned(Self::Equity) }
+    /// Twelve months' net income over average assets.
+    ReturnOnAssets { Ratio, Percent, pine: Some("RETURN_ON_ASSETS"), concepts: [],
+        formula: returned(Self::TotalAssets) }
+    /// Current assets over current liabilities.
+    CurrentRatio { Ratio, Times, pine: Some("CURRENT_RATIO"), concepts: [],
+        formula: times(&[Self::CurrentAssets], &[], Self::CurrentLiabilities) }
+    /// Current assets without inventory over current liabilities.
+    QuickRatio { Ratio, Times, pine: Some("QUICK_RATIO"), concepts: [],
+        formula: times(&[Self::CurrentAssets], &[Self::Inventory], Self::CurrentLiabilities) }
+    /// Total debt over shareholders' equity.
+    DebtToEquity { Ratio, Times, pine: Some("DEBT_TO_EQUITY"), concepts: [],
+        formula: times(&[Self::TotalDebt], &[], Self::Equity) }
+    /// Total debt over total assets.
+    DebtToAssets { Ratio, Times, pine: Some("DEBT_TO_ASSET"), concepts: [],
+        formula: times(&[Self::TotalDebt], &[], Self::TotalAssets) }
+    /// Revenue over average assets, twelve months.
+    AssetTurnover { Ratio, Times, pine: Some("ASSET_TURNOVER"), concepts: [],
+        formula: Formula::Quotient {
+            numerator: &[Self::Revenue], less: &[], denominator: Self::TotalAssets,
+            scale: 1.0, averaged: true,
+        } }
+    /// Dividends paid as a share of net income.
+    PayoutRatio { Ratio, Percent, pine: Some("DIVIDEND_PAYOUT_RATIO"), concepts: [],
+        formula: percent(&[Self::DividendsPaid], Self::NetIncome) }
 }
 
 impl MetricId {

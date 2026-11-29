@@ -209,3 +209,10 @@ pub fn annual_facts(concepts: &[(&str, &[(i32, f64)])]) -> crate::CompanyFacts {
     let body = format!("{{\"facts\":{{\"us-gaap\":{{{}}}}}}}", concepts.join(","));
     crate::financials::parse_facts(body.as_bytes(), &[]).expect("facts")
 }
+
+impl crate::CompanyFacts {
+    /// Moves a concept's facts to another unit, which [`annual_facts`] always writes as `USD`.
+    pub fn relabel(&mut self, tag: &str, unit: &str) {
+        self.set_unit(tag, unit);
+    }
+}

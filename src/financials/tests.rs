@@ -320,3 +320,72 @@ fn banks_and_insurers_have_statements_of_their_own() {
     let bank = Statement::Income.rows(Industry::Bank);
     assert!(bank.iter().all(|row| row.metric != MetricId::GrossProfit));
 }
+
+#[test]
+fn ratios_come_from_figures_of_the_same_period_and_returns_from_average_balances() {
+    let (before_start, before_end) = ("2022-10-02", "2023-09-30");
+    let assets = concept(
+        "Assets",
+        "USD",
+        &[
+            ("", before_end, 300.0, "k0", "10-K", "2023-11-01"),
+            ("", YEAR.1, 500.0, "k", "10-K", "2024-11-01"),
+        ],
+    );
+    let income = concept(
+        "NetIncomeLoss",
+        "USD",
+        &[
+            (before_start, before_end, 40.0, "k0", "10-K", "2023-11-01"),
+            row(YEAR, 100.0, "10-K"),
+        ],
+    );
+    let revenue = concept("Revenues", "USD", &[row(YEAR, 400.0, "10-K")]);
+    let facts = facts(&[assets, income, revenue]);
+    let year = |metric| {
+        facts
+            .series(metric, PeriodKind::Year)
+            .iter()
+            .map(Observation::value)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(year(MetricId::NetMargin), [25.0]);
+    assert_eq!(
+        year(MetricId::ReturnOnAssets),
+        [25.0],
+        "100 on an average of 400"
+    );
+    assert!(
+        facts
+            .series(MetricId::ReturnOnAssets, PeriodKind::Quarter)
+            .is_empty(),
+        "a quarter's income is not a year's return"
+    );
+}
+
+#[test]
+fn a_ratio_over_a_deficit_is_not_given() {
+    let balance = |tag, value| {
+        concept(
+            tag,
+            "USD",
+            &[("", YEAR.1, value, "k", "10-K", "2024-11-01")],
+        )
+    };
+    let facts = facts(&[
+        net_income(),
+        balance("StockholdersEquity", -5.0),
+        balance("LongTermDebtNoncurrent", 10.0),
+        balance("DebtCurrent", 2.0),
+    ]);
+    assert!(
+        !facts
+            .series(MetricId::TotalDebt, PeriodKind::Year)
+            .is_empty()
+    );
+    assert!(
+        facts
+            .series(MetricId::DebtToEquity, PeriodKind::Year)
+            .is_empty()
+    );
+}

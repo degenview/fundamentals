@@ -35,6 +35,8 @@ pub enum Statement {
     BalanceSheet,
     /// Where cash went.
     CashFlow,
+    /// Ratios: margins, returns, liquidity and debt.
+    Ratios,
 }
 
 /// One line of a statement.
@@ -161,6 +163,35 @@ impl Statement {
                         line(M::Equity),
                         part(M::RetainedEarnings),
                         line(M::SharesOutstanding),
+                    ]
+                }
+            }
+            (Self::Ratios, General) => {
+                const {
+                    &[
+                        line(M::GrossMargin),
+                        line(M::OperatingMargin),
+                        line(M::NetMargin),
+                        line(M::FreeCashFlowMargin),
+                        line(M::ReturnOnEquity),
+                        line(M::ReturnOnAssets),
+                        line(M::CurrentRatio),
+                        line(M::QuickRatio),
+                        line(M::DebtToEquity),
+                        line(M::DebtToAssets),
+                        line(M::AssetTurnover),
+                        line(M::PayoutRatio),
+                    ]
+                }
+            }
+            // Margins on sales and current ratios say nothing about a bank or an insurer.
+            (Self::Ratios, Bank | Insurer) => {
+                const {
+                    &[
+                        line(M::NetMargin),
+                        line(M::ReturnOnEquity),
+                        line(M::ReturnOnAssets),
+                        line(M::PayoutRatio),
                     ]
                 }
             }

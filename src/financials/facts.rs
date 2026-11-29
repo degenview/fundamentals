@@ -56,6 +56,13 @@ impl CompanyFacts {
             .any(|concept| concept.facts.iter().any(|f| f.accession == accession))
     }
 
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn set_unit(&mut self, tag: &str, unit: &str) {
+        for concept in self.concepts.iter_mut().filter(|c| c.tag == tag) {
+            unit.clone_into(&mut concept.unit);
+        }
+    }
+
     pub(super) fn facts_of(&self, taxonomy: &str, tag: &str, unit: &str) -> &[Fact] {
         self.concepts
             .iter()

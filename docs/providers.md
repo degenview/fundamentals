@@ -96,6 +96,18 @@ year to date; there is no fourth quarter.
 Not handled: segment (dimensional) facts, a company's own extension concepts, share counts by
 class, and figures only in exhibits.
 
+## Ratios and valuation
+
+- Ratio metrics (`MetricId` with a `Quotient` formula) are worked out per period from figures of
+  that period; a zero or negative denominator gives nothing. Returns and turnover are for twelve
+  months, over the mean of the balance at the start and end.
+- Price-based figures (`valuation`) use the latest twelve months (else the latest fiscal year),
+  the latest balances and the price given, and follow splits made since a figure was filed.
+  Dividend yield counts regular cash dividends with an ex-date in the last 365 days.
+- Not given, with the reason: foreign private issuers (20-F; the depositary receipt ratio is not
+  in the data), companies with no total share count in the last 200 days (several share classes),
+  statements in another currency than the price, enterprise figures of banks and insurers.
+
 ## Cache
 
 One SQLite file, `fundamentals.sqlite`, in the directory the application names. It holds only what
