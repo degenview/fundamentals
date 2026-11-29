@@ -20,6 +20,7 @@ mod alpaca;
 mod clock;
 mod company;
 mod day;
+mod dividends;
 mod error;
 mod events;
 mod financials;
@@ -39,11 +40,12 @@ pub use alpaca::{AlpacaCredentials, AlpacaKeys};
 pub use clock::{Clock, SystemClock};
 pub use company::{Cik, CompanyFilings, Filing, ResultsRelease};
 pub use day::{Day, ParseDayError};
+pub use dividends::{DividendSummary, Frequency};
 pub use error::{Error, NoCompany, Provider};
 pub use events::{CashCharacter, CorporateActions, Dividend, Payment, Split};
 pub use financials::{
     CompanyFacts, Industry, MetricId, MetricKind, MetricUnit, Observation, PeriodKind, Reported,
-    Statement, StatementRow,
+    Statement, StatementRow, StatementTable, TableCell, TableColumn, TableRow,
 };
 pub use runtime::{Config, Dataset, Fundamentals, Part, Priority, Slot, Snapshot};
 pub use sec::{SecContact, is_contact};

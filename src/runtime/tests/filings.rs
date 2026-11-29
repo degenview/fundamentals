@@ -256,11 +256,9 @@ fn facts_are_of_the_confirmed_company_and_public_when_its_filing_was_accepted() 
     let snapshot = ask_facts(&service, &changes);
     let facts = snapshot.facts.data.expect("facts").value;
     assert_eq!(facts.currency.as_deref(), Some("USD"));
-    // No annual report yet in the facts, so the quarter has no fiscal year to belong to.
-    assert!(
-        facts
-            .series(MetricId::NetIncome, PeriodKind::Quarter)
-            .is_empty()
+    assert_eq!(
+        facts.series(MetricId::NetIncome, PeriodKind::Quarter).len(),
+        1
     );
     assert!(facts.includes("a-3"));
     assert_eq!(facts_requests(&rig), 1);

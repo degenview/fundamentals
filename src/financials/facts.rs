@@ -6,10 +6,12 @@
 //! `fp` and `frame` describe the filing or a calendar quarter, not the fact, and are ignored.
 
 use super::metric;
-use crate::{Day, Filing};
+use super::series::Calendar;
+use crate::{CompanyFilings, Day, Filing};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 /// One statement of one figure by one filing.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -36,17 +38,42 @@ pub(super) struct ConceptFacts {
 }
 
 /// The facts of one company that metrics are built from.
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct CompanyFacts {
     /// The currency the statements are in, as the facts' units say: `USD`, `EUR`...
     pub currency: Option<String>,
     pub(super) concepts: Vec<ConceptFacts>,
+    /// What every series is placed by, read off the facts once: reading them again for each
+    /// figure was most of what a figure cost.
+    #[serde(skip)]
+    pub(super) calendar: OnceLock<Calendar>,
+}
+
+impl PartialEq for CompanyFacts {
+    fn eq(&self, other: &Self) -> bool {
+        self.currency == other.currency && self.concepts == other.concepts
+    }
 }
 
 impl CompanyFacts {
     /// No figure of any metric was found.
     pub fn is_empty(&self) -> bool {
         self.concepts.is_empty()
+    }
+
+    /// The newest 10-Q, 10-K, 20-F or 40-F of `filings` whose period no figure here reaches:
+    /// the SEC's figures can be weeks or a year behind its filings, and what is shown is then
+    /// older than it looks.
+    pub fn missing_report<'a>(&self, filings: &'a CompanyFilings) -> Option<&'a Filing> {
+        let report = filings
+            .filings
+            .iter()
+            .filter(|f| ["10-Q", "10-K", "20-F", "40-F"].contains(&f.form.as_str()))
+            .filter(|f| f.period.is_some())
+            .max_by_key(|f| f.period)?;
+        // A report's stated period end can differ from its figures' by a few days.
+        let reached = self.calendar().newest.map(|newest| newest.plus(7));
+        (reached < report.period).then_some(report)
     }
 
     /// Whether any figure here was stated by the filing `accession`.
@@ -126,6 +153,7 @@ pub(crate) fn parse(body: &[u8], filings: &[Filing]) -> Result<CompanyFacts, Str
     }
     concepts.sort_by(|a, b| (&a.taxonomy, &a.tag, &a.unit).cmp(&(&b.taxonomy, &b.tag, &b.unit)));
     Ok(CompanyFacts {
+        calendar: OnceLock::new(),
         currency: currency(&concepts),
         concepts,
     })
@@ -138,6 +166,11 @@ fn read(fact: Stated, accepted: &HashMap<&str, i64>) -> Option<Fact> {
         None => None,
     };
     let end: Day = fact.end.parse().ok()?;
+    // A proxy statement (DEF 14A and its kin) repeats net income in its pay tables, rounded or
+    // in other units: not a statement of the figure.
+    if fact.form.contains("14A") || fact.form.contains("14C") {
+        return None;
+    }
     if !fact.val.is_finite() || start.is_some_and(|start| start > end) {
         return None;
     }

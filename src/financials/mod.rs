@@ -8,6 +8,7 @@ mod facts;
 mod metric;
 mod series;
 mod statement;
+mod table;
 #[cfg(test)]
 mod tests;
 
@@ -16,3 +17,4 @@ pub(crate) use facts::parse as parse_facts;
 pub use metric::{MetricId, MetricKind, MetricUnit};
 pub use series::{Observation, PeriodKind, Reported};
 pub use statement::{Industry, Statement, StatementRow};
+pub use table::{StatementTable, TableCell, TableColumn, TableRow};

@@ -1,7 +1,7 @@
 //! Fixtures shaped like EDGAR's answers: a company whose fiscal year ends in late September.
 
 use super::*;
-use crate::Filing;
+use crate::{CompanyFilings, Filing};
 use std::fmt::Write;
 
 /// (start, end, value, accession, form, filed)
@@ -388,4 +388,296 @@ fn a_ratio_over_a_deficit_is_not_given() {
             .series(MetricId::DebtToEquity, PeriodKind::Year)
             .is_empty()
     );
+}
+
+#[test]
+fn the_latest_figure_of_a_flow_is_twelve_months_never_one_quarter() {
+    let company = facts(&[net_income()]);
+    // The fourth quarter and the year end on one day.
+    assert_eq!(
+        company.latest(MetricId::NetIncome).map(|o| o.value()),
+        Some(100.0)
+    );
+    let one_quarter = facts(&[concept("NetIncomeLoss", "USD", &[row(Q1, 30.0, "10-Q")])]);
+    assert!(one_quarter.latest(MetricId::NetIncome).is_none());
+}
+
+#[test]
+fn a_release_gets_the_quarters_figure_where_the_year_ends_with_it() {
+    let company = facts(&[net_income()]);
+    let end: crate::Day = YEAR.1.parse().unwrap();
+    assert_eq!(
+        company.by_period_end(MetricId::NetIncome)[&end].value(),
+        25.0
+    );
+}
+
+#[test]
+fn a_table_has_only_reported_rows_and_compares_with_a_year_before() {
+    let facts = crate::testing::annual_facts(&[
+        ("Revenues", &[(2022, 200.0), (2023, 250.0), (2024, 200.0)]),
+        ("NetIncomeLoss", &[(2023, -10.0), (2024, 5.0)]),
+    ]);
+    let rows = Statement::Income.rows(Industry::General);
+    let table = facts.table(rows, PeriodKind::Year, 20);
+    assert_eq!(
+        table
+            .columns
+            .iter()
+            .map(|c| c.fiscal_year)
+            .collect::<Vec<_>>(),
+        [2022, 2023, 2024]
+    );
+    assert_eq!(
+        table.rows.iter().map(|r| r.metric).collect::<Vec<_>>(),
+        [MetricId::Revenue, MetricId::NetIncome]
+    );
+    let growth = |row: usize| -> Vec<Option<f64>> {
+        table.rows[row]
+            .cells
+            .iter()
+            .map(|cell| cell.as_ref().and_then(|cell| cell.growth))
+            .collect()
+    };
+    assert_eq!(growth(0), [None, Some(0.25), Some(-0.2)]);
+    // From a loss of 10 to a profit of 5 is up by one and a half times the loss's size.
+    assert_eq!(growth(1), [None, None, Some(1.5)]);
+    assert!(table.rows[1].cells[0].is_none(), "not reported, not zero");
+    assert!(facts.table(rows, PeriodKind::Quarter, 20).is_empty());
+    assert_eq!(facts.table(rows, PeriodKind::Year, 2).columns.len(), 2);
+}
+
+#[test]
+fn a_figure_the_filer_stopped_reporting_is_not_the_latest() {
+    // Cash and earnings per share last tagged years before the income still reported.
+    let old = ("2017-01-01", "2017-12-31", 5.0, "old", "10-K", "2018-02-01");
+    let facts = facts(&[
+        net_income(),
+        concept(
+            "CashAndCashEquivalentsAtCarryingValue",
+            "USD",
+            &[("", old.1, 5.0, "old", "10-K", "2018-02-01")],
+        ),
+        concept("EarningsPerShareBasic", "USD/shares", &[old]),
+    ]);
+    for (metric, kind) in [
+        (MetricId::Cash, PeriodKind::Quarter),
+        (MetricId::EpsBasic, PeriodKind::Year),
+    ] {
+        assert_eq!(facts.series(metric, kind).len(), 1, "{metric:?} is history");
+        assert!(facts.latest(metric).is_none(), "{metric:?} is not current");
+    }
+}
+
+#[test]
+fn a_stated_year_wins_over_the_sum_of_quarters_ending_with_it() {
+    // The quarters add up to 99; the annual report says 100.
+    let facts = facts(&[concept(
+        "NetIncomeLoss",
+        "USD",
+        &[
+            row(Q1, 30.0, "10-Q"),
+            row(Q2, 20.0, "10-Q"),
+            row(Q3, 25.0, "10-Q"),
+            row(("2024-06-30", YEAR.1), 24.0, "10-K"),
+            row(YEAR, 100.0, "10-K"),
+        ],
+    )]);
+    assert_eq!(
+        facts.latest(MetricId::NetIncome).map(|o| o.value()),
+        Some(100.0)
+    );
+}
+
+#[test]
+fn debt_stated_in_parts_is_added_without_counting_an_overlap_twice() {
+    let balance = |tag: &str, value: f64| {
+        concept(
+            tag,
+            "USD",
+            &[("", YEAR.1, value, "k", "10-K", "2024-11-01")],
+        )
+    };
+    let assets = balance("Assets", 1_000.0);
+    let facts = facts(&[
+        net_income(),
+        assets,
+        balance("LongTermDebtCurrent", 9.0),
+        balance("ShortTermBorrowings", 4.0),
+        // Already inside the short-term borrowings.
+        balance("CommercialPaper", 3.0),
+        balance("LongTermDebtNoncurrent", 68.0),
+    ]);
+    let latest = |metric| facts.latest(metric).map(|o| (o.value(), o.derived));
+    assert_eq!(latest(MetricId::ShortTermDebt), Some((13.0, true)));
+    assert_eq!(latest(MetricId::TotalDebt), Some((81.0, true)));
+}
+
+#[test]
+fn a_registrant_without_an_annual_report_still_has_quarters() {
+    let facts = facts(&[concept(
+        "NetIncomeLoss",
+        "USD",
+        &[
+            row(Q1, 30.0, "10-Q"),
+            row(Q2, 20.0, "10-Q"),
+            row((Q1.0, Q2.1), 50.0, "10-Q"),
+        ],
+    )]);
+    assert_eq!(
+        values(&facts.series(MetricId::NetIncome, PeriodKind::Quarter)),
+        [(2024, Some(1), 30.0, false), (2024, Some(2), 20.0, false)]
+    );
+}
+
+#[test]
+fn a_balance_sheet_of_totals_still_gives_equity_and_liabilities() {
+    let balance = |tag: &str, value: f64| {
+        concept(
+            tag,
+            "USD",
+            &[("", YEAR.1, value, "k", "10-K", "2024-11-01")],
+        )
+    };
+    let facts = facts(&[
+        net_income(),
+        balance("LiabilitiesAndStockholdersEquity", 1_000.0),
+        balance(
+            "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
+            400.0,
+        ),
+        balance("MinorityInterest", 30.0),
+        balance("RedeemableNoncontrollingInterestEquityCarryingAmount", 5.0),
+    ]);
+    let latest = |metric| facts.latest(metric).map(|o| o.value());
+    assert_eq!(latest(MetricId::Equity), Some(370.0));
+    assert_eq!(latest(MetricId::TotalLiabilities), Some(595.0));
+}
+
+#[test]
+fn a_report_the_figures_do_not_reach_is_named() {
+    let company = |period: &str| CompanyFilings {
+        cik: crate::Cik::new(1),
+        name: "Fixture".into(),
+        industry: None,
+        filings: vec![Filing {
+            accession: "newer".into(),
+            form: "10-Q".into(),
+            filed: "2025-02-01".parse().unwrap(),
+            period: Some(period.parse().unwrap()),
+            accepted_ms: 0,
+            document: String::new(),
+            description: String::new(),
+            items: Vec::new(),
+        }],
+    };
+    // The figures end with the year, 2024-09-28.
+    let facts = facts(&[net_income()]);
+    assert!(facts.missing_report(&company("2024-09-30")).is_none());
+    let behind = company("2024-12-28");
+    assert_eq!(
+        facts.missing_report(&behind).map(|f| f.accession.as_str()),
+        Some("newer")
+    );
+}
+
+#[test]
+fn a_restated_year_less_unrestated_quarters_gives_no_quarter() {
+    // The year is restated a year later; the nine months never are.
+    let mut later = row(YEAR, 60.0, "10-K");
+    later.3 = "k2";
+    later.5 = "2025-11-01";
+    let facts = facts(&[concept(
+        "Revenues",
+        "USD",
+        &[
+            row((Q1.0, Q3.1), 75.0, "10-Q"),
+            row(YEAR, 100.0, "10-K"),
+            later,
+        ],
+    )]);
+    let year = facts.series(MetricId::Revenue, PeriodKind::Year);
+    assert_eq!(year[0].value(), 60.0);
+    let quarters = facts.series(MetricId::Revenue, PeriodKind::Quarter);
+    assert!(
+        quarters.is_empty(),
+        "neither -15 nor a figure on the old basis"
+    );
+}
+
+#[test]
+fn a_proxy_statement_does_not_restate_a_figure() {
+    let mut proxy = row(YEAR, 0.1, "DEF 14A");
+    proxy.3 = "proxy";
+    proxy.5 = "2025-04-01";
+    let facts = facts(&[concept(
+        "NetIncomeLoss",
+        "USD",
+        &[row(YEAR, 100.0, "10-K"), proxy],
+    )]);
+    assert_eq!(
+        facts.series(MetricId::NetIncome, PeriodKind::Year)[0].value(),
+        100.0
+    );
+}
+
+#[test]
+fn quarters_are_not_taken_from_figures_of_another_concept_and_a_zero_yields() {
+    let facts = facts(&[
+        concept("Revenues", "USD", &[row(YEAR, 0.0, "10-K")]),
+        concept(
+            "RevenueFromContractWithCustomerExcludingAssessedTax",
+            "USD",
+            &[row(YEAR, 100.0, "10-K")],
+        ),
+        concept("NetIncomeLoss", "USD", &[row(YEAR, 100.0, "10-K")]),
+        concept("ProfitLoss", "USD", &[row((Q1.0, Q3.1), 90.0, "10-Q")]),
+    ]);
+    assert_eq!(
+        facts.series(MetricId::Revenue, PeriodKind::Year)[0].value(),
+        100.0
+    );
+    assert!(
+        facts
+            .series(MetricId::NetIncome, PeriodKind::Quarter)
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_quarter_is_worked_out_across_two_tags_a_filer_uses_interchangeably() {
+    // As JPMorgan: the year under one revenue tag, the nine months under another, and an
+    // earlier quarter under both with one value.
+    let facts = facts(&[
+        concept(
+            "Revenues",
+            "USD",
+            &[row(Q1, 30.0, "10-Q"), row(YEAR, 100.0, "10-K")],
+        ),
+        concept(
+            "RevenuesNetOfInterestExpense",
+            "USD",
+            &[row(Q1, 30.0, "10-Q"), row((Q1.0, Q3.1), 75.0, "10-Q")],
+        ),
+    ]);
+    let quarters = facts.series(MetricId::Revenue, PeriodKind::Quarter);
+    assert_eq!(quarters.last().map(|q| q.value()), Some(25.0));
+}
+
+#[test]
+fn a_small_restatement_on_one_side_takes_both_as_first_stated() {
+    let mut later = row((Q1.0, Q3.1), 74.0, "10-Q");
+    later.3 = "q3-again";
+    later.5 = "2025-08-01";
+    let facts = facts(&[concept(
+        "Revenues",
+        "USD",
+        &[
+            row((Q1.0, Q3.1), 75.0, "10-Q"),
+            later,
+            row(YEAR, 100.0, "10-K"),
+        ],
+    )]);
+    let quarters = facts.series(MetricId::Revenue, PeriodKind::Quarter);
+    assert_eq!(quarters.last().map(|q| q.value()), Some(25.0), "not 26");
 }

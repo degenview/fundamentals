@@ -1,6 +1,6 @@
 use super::*;
 use crate::testing::annual_facts;
-use crate::{Cik, Dividend, Filing};
+use crate::{Cik, Dividend, Filing, Payment};
 
 fn day(text: &str) -> Day {
     text.parse().expect(text)
