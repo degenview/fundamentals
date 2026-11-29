@@ -44,6 +44,10 @@ pub(super) enum Formula {
     Difference(&'static [MetricId]),
     /// All added.
     Sum(&'static [MetricId]),
+    /// A balance filers state in parts rather than as one figure. Each part is its first
+    /// reported concept, so alternatives that overlap are not both counted; the parts that are
+    /// reported are added.
+    Parts(&'static [&'static [Concept]]),
     /// `numerator / denominator × scale`. None where the denominator is zero or negative:
     /// the ratio would not mean what its name says.
     Quotient {
@@ -133,6 +137,13 @@ macro_rules! metrics {
     (@formula $formula:expr) => { Some($formula) };
 }
 
+/// What short-term debt is made of where it is not stated as one figure.
+const SHORT_TERM_DEBT: &[&[Concept]] = &[
+    &[gaap("LongTermDebtCurrent")],
+    // Commercial paper is one of the short-term borrowings.
+    &[gaap("ShortTermBorrowings"), gaap("CommercialPaper")],
+];
+
 const fn gaap(tag: &'static str) -> Concept {
     ("us-gaap", tag)
 }
@@ -140,12 +151,14 @@ const fn ifrs(tag: &'static str) -> Concept {
     ("ifrs-full", tag)
 }
 
-use Formula::{Difference, Sum};
+use Formula::{Difference, Parts, Sum};
 
 metrics! {
     /// Total revenue.
     Revenue { Flow, Money, pine: Some("TOTAL_REVENUE"), concepts: [
         gaap("Revenues"),
+        // A bank's total, which several state under no other concept.
+        gaap("RevenuesNetOfInterestExpense"),
         gaap("RevenueFromContractWithCustomerExcludingAssessedTax"),
         gaap("RevenueFromContractWithCustomerIncludingAssessedTax"),
         gaap("SalesRevenueNet"),
@@ -270,6 +283,7 @@ metrics! {
     Cash { Balance, Money, pine: Some("CASH_N_EQUIVALENTS"), concepts: [
         gaap("CashAndCashEquivalentsAtCarryingValue"),
         gaap("CashAndDueFromBanks"),
+        gaap("Cash"),
         ifrs("CashAndCashEquivalents"),
     ] }
     /// Trade receivables, net.
@@ -315,8 +329,9 @@ metrics! {
     /// Debt due within a year, current portion of long-term debt included.
     ShortTermDebt { Balance, Money, pine: Some("SHORT_TERM_DEBT"), concepts: [
         gaap("DebtCurrent"),
+        ifrs("CurrentBorrowingsAndCurrentPortionOfNoncurrentBorrowings"),
         ifrs("CurrentBorrowings"),
-    ] }
+    ], formula: Parts(SHORT_TERM_DEBT) }
     /// Debt due after a year.
     LongTermDebt { Balance, Money, pine: Some("LONG_TERM_DEBT"), concepts: [
         gaap("LongTermDebtNoncurrent"),
@@ -374,6 +389,7 @@ metrics! {
         gaap("PaymentsOfDividends"),
         gaap("PaymentsOfDividendsCommonStock"),
         ifrs("DividendsPaidClassifiedAsFinancingActivities"),
+        ifrs("DividendsPaidToEquityHoldersOfParentClassifiedAsFinancingActivities"),
     ] }
     /// Shares bought back, as a positive amount paid.
     ShareRepurchases { Flow, Money, pine: Some("PURCHASE_OF_STOCK"), concepts: [
@@ -471,7 +487,13 @@ impl MetricId {
 
 /// Every concept any metric reads: the only facts worth keeping.
 pub(super) fn concepts() -> impl Iterator<Item = Concept> {
-    MetricId::ALL
-        .iter()
-        .flat_map(|metric| metric.definition().concepts.iter().copied())
+    MetricId::ALL.iter().flat_map(|metric| {
+        let definition = metric.definition();
+        let parts = match definition.formula {
+            Some(Formula::Parts(parts)) => parts,
+            _ => &[],
+        };
+        let of_parts = parts.iter().flat_map(|part| part.iter());
+        definition.concepts.iter().chain(of_parts).copied()
+    })
 }

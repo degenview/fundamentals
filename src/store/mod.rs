@@ -11,7 +11,7 @@ use std::time::Duration;
 
 const FILE: &str = "fundamentals.sqlite";
 /// Raise when a stored body changes meaning or shape.
-const VERSION: i64 = 3;
+const VERSION: i64 = 4;
 
 /// Which dataset a row holds.
 #[derive(Clone, Copy, Debug)]

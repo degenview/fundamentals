@@ -90,11 +90,33 @@ year to date; there is no fourth quarter.
 - The first and the latest statement of each period are both kept, each with when it became public
   (the filing's acceptance; the end of the filing day when the filing is not listed).
 - A formula (gross profit, EBITDA, total debt, free cash flow) needs every input of the same
-  period.
+  period. Short-term debt stated only in parts (the current portion of long-term debt, and
+  short-term borrowings or commercial paper) is the sum of the parts reported; a part under a
+  concept the registry does not read is missing from it.
 - A cover page's share count belongs to the period its report covers.
 
 Not handled: segment (dimensional) facts, a company's own extension concepts, share counts by
 class, and figures only in exhibits.
+
+## The latest figure
+
+`CompanyFacts::latest` gives a figure only while it is current: its period ends within 460 days
+of the newest period reported. Filers drop concepts (Berkshire Hathaway's share count and
+earnings per share are now by class only, so the last undimensioned ones are over a decade old).
+Where a fiscal year ends with the trailing twelve months, the year as stated is given, not the sum
+of its quarters.
+
+## Checked against filings
+
+On 2026-11-29 the newest statements of AAPL, MSFT, NVDA, JPM, PGR, SAP and BRK.B were compared
+with the filings' own statement pages. Known differences:
+
+- A figure is what the filer tagged, even rounded: NVIDIA's second-quarter dividends are tagged
+  as 6,000 million in a note, where the year-to-date figures give 6,047 million.
+- SAP tags its total operating expenses including cost of revenue.
+- SAP's cover share count includes treasury shares, so its book value per share is understated.
+- Microsoft states no single depreciation and amortization figure, so no EBITDA is given.
+- No Berkshire share count, earnings per share or market value: they are stated by class only.
 
 ## Ratios and valuation
 

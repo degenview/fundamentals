@@ -85,6 +85,9 @@ const YEAR: std::ops::RangeInclusive<i32> = 340..=385;
 /// The statements of a share count on a filing's cover are dated up to this long after the
 /// period it reports.
 const COVER_DAYS: i32 = 120;
+/// How far behind the newest reported period a figure may end and still describe the company
+/// now: an annual figure stays current until the next annual report, with some slack.
+const CURRENT_DAYS: i32 = 460;
 
 fn length(start: Day, end: Day) -> i32 {
     end.epoch_days() - start.epoch_days() + 1
@@ -339,17 +342,38 @@ impl CompanyFacts {
     /// The figure that describes the company now: a balance's latest quarter; for anything that
     /// runs over time the latest twelve months, else the latest fiscal year (which is all some
     /// filers report). A single quarter's figure is never given as such a figure, except for a
-    /// ratio that has no twelve months.
+    /// ratio that has no twelve months. A figure the filer stopped reporting is not one: none is
+    /// given rather than one from years ago.
     pub fn latest(&self, metric: MetricId) -> Option<Observation> {
+        let newest = self.newest_period_end()?;
+        self.most_recent(metric)
+            .filter(|found| newest.epoch_days() - found.end.epoch_days() <= CURRENT_DAYS)
+    }
+
+    /// The end of the newest period any figure is reported for. Balances alone do not say it:
+    /// a cover page's share count is dated after the period.
+    fn newest_period_end(&self) -> Option<Day> {
+        self.concepts
+            .iter()
+            .flat_map(|concept| &concept.facts)
+            .filter(|fact| fact.start.is_some())
+            .map(|fact| fact.end)
+            .max()
+    }
+
+    /// [`Self::latest`], however old.
+    fn most_recent(&self, metric: MetricId) -> Option<Observation> {
         let last = |kind| self.series(metric, kind).pop();
         if metric.kind() == MetricKind::Balance {
             return last(PeriodKind::Quarter);
         }
+        // Where a year ends with the trailing twelve months, the year as stated is exact and the
+        // sum of its quarters may not be (a fourth quarter's per-share figure is worked out).
         let twelve_months = match (
             last(PeriodKind::TrailingTwelveMonths),
             last(PeriodKind::Year),
         ) {
-            (Some(trailing), Some(year)) if year.end > trailing.end => Some(year),
+            (Some(trailing), Some(year)) if year.end >= trailing.end => Some(year),
             (Some(trailing), _) => Some(trailing),
             (None, year) => year,
         };
@@ -521,9 +545,55 @@ impl CompanyFacts {
             .collect()
     }
 
+    /// Fills the balances left out from the parts reported of them (see [`Formula::Parts`]).
+    fn add_parts(&self, parts: &[&[(&str, &str)]], periods: &mut Periods) {
+        let Some(currency) = &self.currency else {
+            return;
+        };
+        let reported: Vec<Periods> = parts
+            .iter()
+            .map(|alternatives| {
+                let mut part = Periods::new();
+                for &(taxonomy, tag) in *alternatives {
+                    let facts = self.facts_of(taxonomy, tag, currency);
+                    for (key, value) in stated(facts, &format!("{taxonomy}:{tag}"), true) {
+                        part.entry(key).or_insert(value);
+                    }
+                }
+                part
+            })
+            .collect();
+        let dates: BTreeSet<(Day, Day)> = reported.iter().flat_map(|p| p.keys().copied()).collect();
+        for date in dates {
+            if periods.contains_key(&date) {
+                continue;
+            }
+            let mut found = reported.iter().filter_map(|part| part.get(&date));
+            let Some(mut total) = found.next().cloned() else {
+                continue;
+            };
+            for other in found {
+                total.first = combine(
+                    &total.first,
+                    &other.first,
+                    total.first.value + other.first.value,
+                );
+                total.latest = combine(
+                    &total.latest,
+                    &other.latest,
+                    total.latest.value + other.latest.value,
+                );
+            }
+            total.derived = true;
+            total.concept = None;
+            periods.insert(date, total);
+        }
+    }
+
     /// Fills periods the concepts left out from figures of the same period.
     fn apply(&self, formula: Formula, periods: &mut Periods) {
         let (inputs, sum) = match formula {
+            Formula::Parts(parts) => return self.add_parts(parts, periods),
             Formula::Sum(inputs) => (inputs, true),
             Formula::Difference(inputs) => (inputs, false),
             // Ratios are worked out from whole series, see `quotient`.

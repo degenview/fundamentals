@@ -446,3 +446,69 @@ fn a_table_has_only_reported_rows_and_compares_with_a_year_before() {
     assert!(facts.table(rows, PeriodKind::Quarter, 20).is_empty());
     assert_eq!(facts.table(rows, PeriodKind::Year, 2).columns.len(), 2);
 }
+
+#[test]
+fn a_figure_the_filer_stopped_reporting_is_not_the_latest() {
+    // Cash and earnings per share last tagged years before the income still reported.
+    let old = ("2017-01-01", "2017-12-31", 5.0, "old", "10-K", "2018-02-01");
+    let facts = facts(&[
+        net_income(),
+        concept(
+            "CashAndCashEquivalentsAtCarryingValue",
+            "USD",
+            &[("", old.1, 5.0, "old", "10-K", "2018-02-01")],
+        ),
+        concept("EarningsPerShareBasic", "USD/shares", &[old]),
+    ]);
+    for (metric, kind) in [
+        (MetricId::Cash, PeriodKind::Quarter),
+        (MetricId::EpsBasic, PeriodKind::Year),
+    ] {
+        assert_eq!(facts.series(metric, kind).len(), 1, "{metric:?} is history");
+        assert!(facts.latest(metric).is_none(), "{metric:?} is not current");
+    }
+}
+
+#[test]
+fn a_stated_year_wins_over_the_sum_of_quarters_ending_with_it() {
+    // The quarters add up to 99; the annual report says 100.
+    let facts = facts(&[concept(
+        "NetIncomeLoss",
+        "USD",
+        &[
+            row(Q1, 30.0, "10-Q"),
+            row(Q2, 20.0, "10-Q"),
+            row(Q3, 25.0, "10-Q"),
+            row(("2024-06-30", YEAR.1), 24.0, "10-K"),
+            row(YEAR, 100.0, "10-K"),
+        ],
+    )]);
+    assert_eq!(
+        facts.latest(MetricId::NetIncome).map(|o| o.value()),
+        Some(100.0)
+    );
+}
+
+#[test]
+fn debt_stated_in_parts_is_added_without_counting_an_overlap_twice() {
+    let balance = |tag: &str, value: f64| {
+        concept(
+            tag,
+            "USD",
+            &[("", YEAR.1, value, "k", "10-K", "2024-11-01")],
+        )
+    };
+    let assets = balance("Assets", 1_000.0);
+    let facts = facts(&[
+        net_income(),
+        assets,
+        balance("LongTermDebtCurrent", 9.0),
+        balance("ShortTermBorrowings", 4.0),
+        // Already inside the short-term borrowings.
+        balance("CommercialPaper", 3.0),
+        balance("LongTermDebtNoncurrent", 68.0),
+    ]);
+    let latest = |metric| facts.latest(metric).map(|o| (o.value(), o.derived));
+    assert_eq!(latest(MetricId::ShortTermDebt), Some((13.0, true)));
+    assert_eq!(latest(MetricId::TotalDebt), Some((81.0, true)));
+}
