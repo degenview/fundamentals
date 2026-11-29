@@ -116,7 +116,7 @@ fn latest(facts: &CompanyFacts, metric: MetricId) -> Option<Observation> {
 
 /// New shares per old share from every split after `day`: what turns a share count stated then
 /// into today's, and divides a per-share figure stated then.
-pub(crate) fn split_factor(splits: &[Split], day: Day, today: Day) -> f64 {
+pub fn split_factor(splits: &[Split], day: Day, today: Day) -> f64 {
     splits
         .iter()
         .filter(|split| split.ex_date > day && split.ex_date <= today)

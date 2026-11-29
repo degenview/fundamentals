@@ -51,4 +51,4 @@ pub use security::Symbol;
 #[cfg(feature = "ureq")]
 pub use transport::UreqTransport;
 pub use transport::{Request, Response, Transport, TransportError};
-pub use valuation::{Unavailable, Valuation, ValuationId, ValuationInput, valuation};
+pub use valuation::{Unavailable, Valuation, ValuationId, ValuationInput, split_factor, valuation};
