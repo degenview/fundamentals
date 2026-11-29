@@ -681,3 +681,22 @@ fn a_small_restatement_on_one_side_takes_both_as_first_stated() {
     let quarters = facts.series(MetricId::Revenue, PeriodKind::Quarter);
     assert_eq!(quarters.last().map(|q| q.value()), Some(25.0), "not 26");
 }
+
+#[test]
+fn a_series_asked_for_again_is_the_same_and_a_copy_of_the_facts_keeps_it() {
+    let facts = facts(&[net_income(), cash_flow()]);
+    let first = facts.series(MetricId::NetIncome, PeriodKind::Quarter);
+    assert_eq!(
+        first,
+        facts.series(MetricId::NetIncome, PeriodKind::Quarter)
+    );
+    // Another metric and another kind have their own.
+    assert_ne!(
+        first,
+        facts.series(MetricId::OperatingCashFlow, PeriodKind::Quarter)
+    );
+    assert_ne!(first, facts.series(MetricId::NetIncome, PeriodKind::Year));
+    let copy = facts.clone();
+    assert_eq!(copy, facts);
+    assert_eq!(copy.series(MetricId::NetIncome, PeriodKind::Quarter), first);
+}

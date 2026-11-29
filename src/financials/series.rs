@@ -18,6 +18,7 @@ use crate::Day;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 /// Which periods are wanted.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -272,6 +273,24 @@ fn derive_parts(periods: &mut Periods, kind: MetricKind, synonyms: &Synonyms) {
     }
 }
 
+/// Each metric's series of each kind of period, empty until first asked for.
+#[derive(Clone, Debug, Default)]
+pub(super) struct SeriesCache(OnceLock<Box<[OnceLock<Vec<Observation>>]>>);
+
+/// How many kinds of [`PeriodKind`] there are.
+const KINDS: usize = 4;
+
+impl SeriesCache {
+    fn slot(&self, metric: MetricId, kind: PeriodKind) -> &OnceLock<Vec<Observation>> {
+        let slots = self.0.get_or_init(|| {
+            (0..MetricId::ALL.len() * KINDS)
+                .map(|_| OnceLock::new())
+                .collect()
+        });
+        &slots[metric as usize * KINDS + kind as usize]
+    }
+}
+
 /// Where a company's periods lie.
 #[derive(Clone, Debug)]
 pub(super) struct Calendar {
@@ -356,6 +375,17 @@ impl CompanyFacts {
     /// The values of `metric` for each period of `kind` that was reported or can be derived,
     /// oldest first.
     pub fn series(&self, metric: MetricId, kind: PeriodKind) -> Vec<Observation> {
+        self.known(metric, kind).to_vec()
+    }
+
+    /// [`Self::series`] without a copy, worked out the first time it is asked for.
+    fn known(&self, metric: MetricId, kind: PeriodKind) -> &[Observation] {
+        self.cache
+            .slot(metric, kind)
+            .get_or_init(|| self.work_out(metric, kind))
+    }
+
+    fn work_out(&self, metric: MetricId, kind: PeriodKind) -> Vec<Observation> {
         let definition = metric.definition();
         if let Some(Formula::Quotient {
             numerator,
@@ -465,7 +495,7 @@ impl CompanyFacts {
 
     /// [`Self::latest`], however old.
     fn most_recent(&self, metric: MetricId) -> Option<Observation> {
-        let last = |kind| self.series(metric, kind).pop();
+        let last = |kind| self.known(metric, kind).last().cloned();
         if metric.kind() == MetricKind::Balance {
             return last(PeriodKind::Quarter);
         }
