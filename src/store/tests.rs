@@ -1,12 +1,10 @@
 use super::*;
 use crate::testing::TempDir;
 
-fn symbol() -> Symbol {
-    Symbol::new("AAPL").unwrap()
-}
+const SECURITY: &str = "AAPL";
 
 fn read(store: &mut Store) -> Option<(i64, Vec<u32>)> {
-    store.read(&symbol(), Part::Actions).expect("read")
+    store.read(SECURITY, Table::Actions).expect("read")
 }
 
 #[test]
@@ -15,7 +13,7 @@ fn a_row_survives_reopening_and_clearing_removes_the_file() {
     let mut store = Store::new(directory.path().to_owned());
     assert_eq!(read(&mut store), None);
     store
-        .write(&symbol(), Part::Actions, 7, &vec![1_u32, 2])
+        .write(SECURITY, Table::Actions, 7, &vec![1_u32, 2])
         .expect("write");
     let mut reopened = Store::new(directory.path().to_owned());
     assert_eq!(read(&mut reopened), Some((7, vec![1, 2])));
@@ -35,7 +33,7 @@ fn a_damaged_file_is_replaced() {
     let mut store = Store::new(directory.path().to_owned());
     assert_eq!(read(&mut store), None);
     store
-        .write(&symbol(), Part::Actions, 1, &vec![3_u32])
+        .write(SECURITY, Table::Actions, 1, &vec![3_u32])
         .expect("write");
     assert_eq!(read(&mut store), Some((1, vec![3])));
 }
@@ -45,7 +43,7 @@ fn another_version_starts_afresh() {
     let directory = TempDir::new();
     let mut store = Store::new(directory.path().to_owned());
     store
-        .write(&symbol(), Part::Actions, 1, &vec![3_u32])
+        .write(SECURITY, Table::Actions, 1, &vec![3_u32])
         .expect("write");
     drop(store);
     Connection::open(directory.path().join(FILE))
@@ -60,7 +58,7 @@ fn a_row_that_no_longer_decodes_is_nothing_cached() {
     let directory = TempDir::new();
     let mut store = Store::new(directory.path().to_owned());
     store
-        .write(&symbol(), Part::Actions, 1, &"text")
+        .write(SECURITY, Table::Actions, 1, &"text")
         .expect("write");
     assert_eq!(read(&mut store), None);
 }

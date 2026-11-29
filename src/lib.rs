@@ -11,18 +11,21 @@
 //! 3. The [`Config::on_change`] callback says a snapshot changed.
 //!
 //! The crate owns no HTTP stack, credential store or user interface. The application supplies a
-//! [`Transport`], the provider keys ([`AlpacaCredentials`]) and a [`Clock`].
+//! [`Transport`], the provider keys ([`AlpacaCredentials`]), the user's contact address for the
+//! SEC ([`SecContact`]) and a [`Clock`].
 //!
 //! Nothing here is invented: a value a provider does not give is absent, never zero.
 
 mod alpaca;
 mod clock;
+mod company;
 mod day;
 mod error;
 mod events;
 mod lock;
 mod pace;
 mod runtime;
+mod sec;
 mod security;
 mod store;
 mod transport;
@@ -32,10 +35,12 @@ pub mod testing;
 
 pub use alpaca::{AlpacaCredentials, AlpacaKeys};
 pub use clock::{Clock, SystemClock};
+pub use company::{Cik, CompanyFilings, Filing, ResultsRelease};
 pub use day::{Day, ParseDayError};
-pub use error::{Error, Provider};
+pub use error::{Error, NoCompany, Provider};
 pub use events::{CashCharacter, CorporateActions, Dividend, Payment, Split};
-pub use runtime::{Config, Dataset, Fundamentals, Priority, Snapshot};
+pub use runtime::{Config, Dataset, Fundamentals, Part, Priority, Slot, Snapshot};
+pub use sec::{SecContact, is_contact};
 pub use security::Symbol;
 #[cfg(feature = "ureq")]
 pub use transport::UreqTransport;

@@ -4,12 +4,15 @@ Company fundamentals and corporate events, fetched from the providers themselves
 cached on the user's machine. Built for [DegenView](https://github.com/degenview/DegenView), usable
 without it.
 
-Today: **dividends and splits** of US-listed securities from Alpaca's corporate actions API.
+Today, for US-listed securities:
+
+- **dividends and splits** from Alpaca's corporate actions API,
+- the **SEC company** behind a security, its filings, and **when its results came out**.
 
 ```rust,no_run
 use degenview_fundamentals::{
-    AlpacaCredentials, AlpacaKeys, Config, Fundamentals, Priority, Symbol, SystemClock,
-    UreqTransport,
+    AlpacaCredentials, AlpacaKeys, Config, Fundamentals, Part, Priority, SecContact, Symbol,
+    SystemClock, UreqTransport,
 };
 use std::sync::Arc;
 
@@ -23,16 +26,26 @@ impl AlpacaCredentials for Keys {
     }
 }
 
+/// The SEC requires automated clients to say who to write to.
+struct Contact;
+impl SecContact for Contact {
+    fn contact(&self) -> Option<String> {
+        std::env::var("SEC_CONTACT_EMAIL").ok()
+    }
+}
+
 let service = Fundamentals::new(Config {
     cache_dir: "cache/fundamentals".into(),
     transport: Arc::new(UreqTransport::default()),
     alpaca: Arc::new(Keys),
+    sec: Arc::new(Contact),
+    product: "MyApp/1.0".into(),
     clock: Arc::new(SystemClock),
     on_change: Arc::new(|| println!("changed")),
 });
 let apple = Symbol::new("AAPL").expect("a ticker");
 // Ask each time the data is about to be shown: it downloads only what is stale.
-service.request(&apple, Priority::Interactive);
+service.request(&apple, Part::Actions, Priority::Interactive);
 let snapshot = service.snapshot(&apple);
 ```
 

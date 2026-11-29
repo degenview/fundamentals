@@ -6,20 +6,24 @@
 //! replaces it: a failed download adds an error beside it, and a later request tries again.
 
 mod entries;
+mod loads;
 
 use crate::lock::lock;
 use crate::pace::Pacer;
-use crate::store::{Part, Store};
-use crate::{AlpacaCredentials, Clock, CorporateActions, Day, Error, Provider, Symbol, Transport};
-use entries::{Entries, Job};
+use crate::sec::{Sec, TickerList};
+use crate::store::{Store, Table};
+use crate::{
+    AlpacaCredentials, Clock, CompanyFilings, CorporateActions, Error, SecContact, Symbol,
+    Transport,
+};
+use entries::{Entries, Job, Payload};
+use loads::{ACTIONS_TTL_MS, FILINGS_TTL_MS, dataset, is_fresh};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 const WORKERS: usize = 2;
-/// How long corporate actions are fresh.
-const ACTIONS_TTL_MS: i64 = 60 * 60 * 1_000;
 /// Alpaca's free plan allows 200 requests a minute.
 const ALPACA_GAP: Duration = Duration::from_millis(300);
 
@@ -31,6 +35,10 @@ pub struct Config {
     pub transport: Arc<dyn Transport>,
     /// The user's Alpaca keys.
     pub alpaca: Arc<dyn AlpacaCredentials>,
+    /// The user's contact address for the SEC.
+    pub sec: Arc<dyn SecContact>,
+    /// What the application is, for the SEC's `User-Agent`: `DegenView/1.2.3`.
+    pub product: String,
     /// The time.
     pub clock: Arc<dyn Clock>,
     /// Called from a worker thread each time a snapshot changes.
@@ -66,15 +74,53 @@ impl<T> Clone for Dataset<T> {
     }
 }
 
+/// Which dataset of a security is wanted.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Part {
+    /// Dividends and splits, from Alpaca.
+    Actions,
+    /// The company and its filings, from SEC EDGAR.
+    Filings,
+}
+
+/// What is known about one dataset now.
+#[derive(Debug)]
+pub struct Slot<T> {
+    /// From the cache or the last download.
+    pub data: Option<Dataset<T>>,
+    /// The cache is being read or a download is on its way.
+    pub loading: bool,
+    /// Why the last download failed. `data` may still hold older data.
+    pub error: Option<Error>,
+}
+
+impl<T> Default for Slot<T> {
+    fn default() -> Self {
+        Self {
+            data: None,
+            loading: false,
+            error: None,
+        }
+    }
+}
+
+impl<T> Clone for Slot<T> {
+    fn clone(&self) -> Self {
+        Self {
+            data: self.data.clone(),
+            loading: self.loading,
+            error: self.error.clone(),
+        }
+    }
+}
+
 /// What is known about one security now.
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
-    /// Dividends and splits, from the cache or the last download.
-    pub actions: Option<Dataset<CorporateActions>>,
-    /// The cache is being read or a download is on its way.
-    pub loading: bool,
-    /// Why the last download failed. `actions` may still hold older data.
-    pub error: Option<Error>,
+    /// Dividends and splits.
+    pub actions: Slot<CorporateActions>,
+    /// The company and its filings.
+    pub filings: Slot<CompanyFilings>,
 }
 
 struct Inner {
@@ -86,6 +132,9 @@ struct Inner {
     /// Raised by [`Fundamentals::clear`]: a download that began before it is thrown away.
     generation: AtomicU64,
     alpaca_pace: Pacer,
+    sec: Sec,
+    /// EDGAR's ticker list and when it was fetched.
+    tickers: Mutex<Option<(i64, Arc<TickerList>)>>,
 }
 
 /// Stops the workers when the last [`Fundamentals`] is dropped.
@@ -116,6 +165,8 @@ impl Fundamentals {
             revision: AtomicU64::new(0),
             generation: AtomicU64::new(0),
             alpaca_pace: Pacer::new(ALPACA_GAP),
+            sec: Sec::new(),
+            tickers: Mutex::new(None),
         });
         for number in 0..WORKERS {
             let worker = inner.clone();
@@ -134,13 +185,13 @@ impl Fundamentals {
         &self.owner.0
     }
 
-    /// Asks for `symbol`. Cheap and idempotent: call it every time the data is about to be
-    /// shown, such as once a frame. Work is queued only when nothing has been read yet or what is
-    /// there is stale.
-    pub fn request(&self, symbol: &Symbol, priority: Priority) {
+    /// Asks for one dataset of `symbol`. Cheap and idempotent: call it every time the data is
+    /// about to be shown, such as once a frame. Work is queued only when nothing has been read yet
+    /// or what is there is stale.
+    pub fn request(&self, symbol: &Symbol, part: Part, priority: Priority) {
         let inner = self.inner();
         let now = inner.config.clock.now_ms();
-        if lock(&inner.entries).request(symbol, priority, now) {
+        if lock(&inner.entries).request((symbol.clone(), part), priority, now) {
             inner.wake.notify_one();
         }
     }
@@ -170,6 +221,7 @@ impl Fundamentals {
             inner.generation.fetch_add(1, Ordering::AcqRel);
             store.clear()
         };
+        *lock(&inner.tickers) = None;
         lock(&inner.entries).forget();
         inner.changed();
         cleared
@@ -196,69 +248,75 @@ impl Inner {
                 }
             };
             self.run(&job);
-            lock(&self.entries).finish(&job.symbol);
+            lock(&self.entries).finish(&job.key);
             self.changed();
         }
     }
 
     fn run(&self, job: &Job) {
+        let (symbol, part) = &job.key;
+        let (table, ttl) = match part {
+            Part::Actions => (Table::Actions, ACTIONS_TTL_MS),
+            Part::Filings => (Table::Filings, FILINGS_TTL_MS),
+        };
         if job.read_cache {
-            let cached = lock(&self.store).read::<CorporateActions>(&job.symbol, Part::Actions);
-            let dataset = match cached {
-                Ok(Some((fetched_at_ms, value))) => Some(Dataset {
-                    value: Arc::new(value),
-                    fetched_at_ms,
-                }),
-                // An unreadable cache is no cache: the download below replaces it.
-                Ok(None) | Err(_) => None,
-            };
+            let cached = self.cached(symbol, table);
             let now = self.config.clock.now_ms();
-            let fresh_until = dataset
+            let fresh_until = cached
                 .as_ref()
-                .map(|dataset| dataset.fetched_at_ms)
-                .filter(|&at| at <= now && now - at < ACTIONS_TTL_MS)
-                .map(|at| at + ACTIONS_TTL_MS);
-            self.publish(job, |entry| entry.cached(dataset, fresh_until));
+                .filter(|(at, _)| is_fresh(*at, ttl, now))
+                .map(|(at, _)| at + ttl);
+            self.publish(job, |entry| {
+                entry.cached(cached.map(|(_, data)| data), fresh_until)
+            });
             if fresh_until.is_some() {
                 return;
             }
         }
-        let result = self.download(&job.symbol);
-        let now = self.config.clock.now_ms();
-        match result {
-            Ok(actions) => {
-                let stored = {
-                    let mut store = lock(&self.store);
-                    if self.generation.load(Ordering::Acquire) != job.generation {
-                        return;
-                    }
-                    store.write(&job.symbol, Part::Actions, now, &actions)
-                };
-                let dataset = Dataset {
-                    value: Arc::new(actions),
-                    fetched_at_ms: now,
-                };
-                self.publish(job, |entry| {
-                    entry.downloaded(dataset, stored.err(), now + ACTIONS_TTL_MS)
-                });
+        let outcome = match part {
+            Part::Actions => self.download_actions(symbol).map(|actions| {
+                self.keep(job, table, &actions)
+                    .map(|(now, error)| (Payload::Actions(dataset(actions, now)), error, now))
+            }),
+            Part::Filings => self.download_filings(symbol).map(|stored| {
+                self.keep(job, table, &stored).map(|(now, error)| {
+                    (Payload::Filings(dataset(stored.company, now)), error, now)
+                })
+            }),
+        };
+        match outcome {
+            Ok(Some((data, cache_error, now))) => {
+                self.publish(job, |entry| entry.downloaded(data, cache_error, now + ttl));
             }
-            Err(error) => self.publish(job, |entry| entry.failed(error, now)),
+            // The cache was cleared while this ran.
+            Ok(None) => {}
+            Err(error) => {
+                if matches!(error, Error::NoCompany(_)) {
+                    let _ = lock(&self.store).remove(symbol.as_str(), table);
+                }
+                let now = self.config.clock.now_ms();
+                self.publish(job, |entry| entry.failed(error, now));
+            }
         }
     }
 
-    fn download(&self, symbol: &Symbol) -> Result<CorporateActions, Error> {
-        let keys = self
-            .config
-            .alpaca
-            .keys()
-            .ok_or(Error::MissingCredentials(Provider::Alpaca))?;
-        crate::alpaca::corporate_actions(
-            self.config.transport.as_ref(),
-            &self.alpaca_pace,
-            &keys,
-            symbol,
-            Day::from_unix_ms(self.config.clock.now_ms()),
-        )
+    /// Writes a download to the cache unless it was cleared meanwhile. Returns when, and why it
+    /// could not be written.
+    fn keep<T: serde::Serialize>(
+        &self,
+        job: &Job,
+        table: Table,
+        value: &T,
+    ) -> Option<(i64, Option<Error>)> {
+        let now = self.config.clock.now_ms();
+        let mut store = lock(&self.store);
+        if self.generation.load(Ordering::Acquire) != job.generation {
+            return None;
+        }
+        Some((
+            now,
+            store.write(job.key.0.as_str(), table, now, value).err(),
+        ))
     }
 
     /// Applies `change` unless the cache was cleared since the job began.
@@ -268,7 +326,7 @@ impl Inner {
             if self.generation.load(Ordering::Acquire) != job.generation {
                 return;
             }
-            let Some(entry) = entries.get_mut(&job.symbol) else {
+            let Some(entry) = entries.get_mut(&job.key) else {
                 return;
             };
             change(entry);

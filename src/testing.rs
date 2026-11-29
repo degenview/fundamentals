@@ -1,7 +1,9 @@
 //! A scripted network, a clock moved by hand and a throwaway directory.
 
 use crate::lock::lock;
-use crate::{AlpacaCredentials, AlpacaKeys, Clock, Request, Response, Transport, TransportError};
+use crate::{
+    AlpacaCredentials, AlpacaKeys, Clock, Request, Response, SecContact, Transport, TransportError,
+};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -116,6 +118,30 @@ impl AlpacaCredentials for FakeAlpaca {
             key_id: "test-key".into(),
             secret: "test-secret".into(),
         })
+    }
+}
+
+/// A contact address that can be taken away.
+#[derive(Debug)]
+pub struct FakeContact(AtomicBool);
+
+impl FakeContact {
+    /// With an address given, or without.
+    pub fn new(given: bool) -> Self {
+        Self(AtomicBool::new(given))
+    }
+
+    /// Gives or withdraws the address.
+    pub fn set_given(&self, given: bool) {
+        self.0.store(given, Ordering::SeqCst);
+    }
+}
+
+impl SecContact for FakeContact {
+    fn contact(&self) -> Option<String> {
+        self.0
+            .load(Ordering::SeqCst)
+            .then(|| "tester@example.com".to_owned())
     }
 }
 

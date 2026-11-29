@@ -6,14 +6,30 @@ use std::time::Duration;
 pub enum Provider {
     /// Alpaca's market data API.
     Alpaca,
+    /// The SEC's EDGAR system.
+    Sec,
 }
 
 impl fmt::Display for Provider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Alpaca => "Alpaca",
+            Self::Sec => "SEC EDGAR",
         })
     }
+}
+
+/// Why no SEC filings are shown for a security. Showing another company's would be worse than
+/// showing none.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NoCompany {
+    /// EDGAR lists no company under the ticker: a fund share class, a foreign or delisted
+    /// security.
+    NotListed,
+    /// EDGAR lists the ticker under a company of another name.
+    NameMismatch,
+    /// The company's own record does not claim the ticker.
+    TickerNotClaimed,
 }
 
 /// Why data could not be had. The variant is what to decide on; the text is English for logs, and
@@ -23,6 +39,12 @@ pub enum Error {
     /// No keys are configured for the provider, so nothing was sent.
     #[error("no {0} keys")]
     MissingCredentials(Provider),
+    /// The user gave no contact address, which the SEC requires, so nothing was sent to it.
+    #[error("no contact address for the SEC")]
+    MissingContact,
+    /// No SEC company is known to be this security's.
+    #[error("no SEC company for this security: {0:?}")]
+    NoCompany(NoCompany),
     /// The provider did not accept the keys (HTTP 401).
     #[error("{0} did not accept the keys")]
     Unauthorized(Provider),
@@ -73,6 +95,8 @@ impl Error {
             Self::RateLimited { .. } | Self::Network { .. } | Self::Malformed { .. } => true,
             Self::Status { status, .. } => matches!(status, 408 | 425 | 500..=599),
             Self::MissingCredentials(_)
+            | Self::MissingContact
+            | Self::NoCompany(_)
             | Self::Unauthorized(_)
             | Self::Forbidden(_)
             | Self::Cache(_) => false,

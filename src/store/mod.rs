@@ -2,7 +2,7 @@
 //! can be downloaded again, so there are no migrations: a file of another version, or one that is
 //! not readable, is deleted and started afresh.
 
-use crate::{Error, Symbol};
+use crate::Error;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -11,18 +11,28 @@ use std::time::Duration;
 
 const FILE: &str = "fundamentals.sqlite";
 /// Raise when a stored body changes meaning or shape.
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 
-/// Which dataset of a security a row holds.
+/// Which dataset a row holds.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Part {
+pub(crate) enum Table {
+    /// A security's dividends and splits.
     Actions,
+    /// A security's company and filings.
+    Filings,
+    /// EDGAR's whole ticker list, under [`EVERYTHING`].
+    Tickers,
 }
 
-impl Part {
+/// The security of a row that is about none in particular. No ticker contains `*`.
+pub(crate) const EVERYTHING: &str = "*";
+
+impl Table {
     fn key(self) -> &'static str {
         match self {
             Self::Actions => "actions",
+            Self::Filings => "filings",
+            Self::Tickers => "tickers",
         }
     }
 }
@@ -41,18 +51,18 @@ impl Store {
         }
     }
 
-    /// What is cached for `symbol`, with when it was fetched. A row that no longer decodes is
+    /// What is cached for `security`, with when it was fetched. A row that no longer decodes is
     /// nothing cached.
     pub(crate) fn read<T: DeserializeOwned>(
         &mut self,
-        symbol: &Symbol,
-        part: Part,
+        security: &str,
+        table: Table,
     ) -> Result<Option<(i64, T)>, Error> {
         let row: Option<(i64, String)> = self
             .connection()?
             .query_row(
                 "SELECT fetched_at, body FROM dataset WHERE security = ?1 AND part = ?2",
-                params![symbol.as_str(), part.key()],
+                params![security, table.key()],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
@@ -62,8 +72,8 @@ impl Store {
 
     pub(crate) fn write<T: Serialize>(
         &mut self,
-        symbol: &Symbol,
-        part: Part,
+        security: &str,
+        table: Table,
         fetched_at: i64,
         value: &T,
     ) -> Result<(), Error> {
@@ -72,7 +82,18 @@ impl Store {
             .execute(
                 "INSERT OR REPLACE INTO dataset (security, part, fetched_at, body)
                  VALUES (?1, ?2, ?3, ?4)",
-                params![symbol.as_str(), part.key(), fetched_at, body],
+                params![security, table.key(), fetched_at, body],
+            )
+            .map_err(cache_error)?;
+        Ok(())
+    }
+
+    /// Forgets what is cached for `security`.
+    pub(crate) fn remove(&mut self, security: &str, table: Table) -> Result<(), Error> {
+        self.connection()?
+            .execute(
+                "DELETE FROM dataset WHERE security = ?1 AND part = ?2",
+                params![security, table.key()],
             )
             .map_err(cache_error)?;
         Ok(())

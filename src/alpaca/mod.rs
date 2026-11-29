@@ -4,11 +4,13 @@
 //! their fields, and pagination by `next_page_token`. The endpoint filters its date range by the
 //! day Alpaca processed an action, not by ex-date, and gives no declaration or announcement date.
 
+mod asset;
 mod wire;
 
 use crate::pace::Pacer;
 use crate::transport::{Request, Response, Transport, TransportError};
 use crate::{CorporateActions, Day, Error, Provider, Symbol};
+pub(crate) use asset::asset_name;
 use std::fmt;
 use std::time::Duration;
 
@@ -44,6 +46,24 @@ pub trait AlpacaCredentials: Send + Sync {
     fn keys(&self) -> Option<AlpacaKeys>;
 }
 
+/// One signed GET.
+fn send(
+    transport: &dyn Transport,
+    pacer: &Pacer,
+    keys: &AlpacaKeys,
+    url: String,
+) -> Result<Response, TransportError> {
+    pacer.wait();
+    transport.get(&Request {
+        url,
+        headers: vec![
+            ("APCA-API-KEY-ID", keys.key_id.clone()),
+            ("APCA-API-SECRET-KEY", keys.secret.clone()),
+        ],
+        max_body_bytes: MAX_BODY_BYTES,
+    })
+}
+
 /// Every dividend and split of `symbol`, including those announced for the year after `today`.
 pub(crate) fn corporate_actions(
     transport: &dyn Transport,
@@ -59,16 +79,7 @@ pub(crate) fn corporate_actions(
     let mut collected = wire::Collected::default();
     let mut url = first_page.clone();
     for _ in 0..MAX_PAGES {
-        pacer.wait();
-        let request = Request {
-            url,
-            headers: vec![
-                ("APCA-API-KEY-ID", keys.key_id.clone()),
-                ("APCA-API-SECRET-KEY", keys.secret.clone()),
-            ],
-            max_body_bytes: MAX_BODY_BYTES,
-        };
-        let body = body_of(transport.get(&request))?;
+        let body = body_of(send(transport, pacer, keys, url))?;
         match collected.add_page(&body).map_err(malformed)? {
             Some(token) => url = format!("{first_page}&page_token={}", query_escape(&token)),
             None => return collected.finish().map_err(malformed),

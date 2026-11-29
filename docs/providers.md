@@ -26,6 +26,45 @@ are fresh for an hour.
 
 Amounts are as paid then. They are not restated for later splits.
 
+## SEC EDGAR
+
+Every request sends `User-Agent: <product> <the user's contact address>`; without an address
+nothing is sent. Requests keep 125 ms between them (8 a second; the SEC's limit is 10). After a 403
+or 429 nothing is sent for 10 minutes, or longer if `Retry-After` says so.
+
+| Request | Used for |
+| --- | --- |
+| `www.sec.gov/files/company_tickers_exchange.json` | Ticker to company (CIK). Shared by every security, fresh for 7 days |
+| `data.sec.gov/submissions/CIK##########.json` | The company and its newest filings, fresh for 15 minutes |
+| `data.sec.gov/submissions/CIK##########-submissions-NNN.json` | Older filings: read when nothing is cached, at most 12 pages, none ending before 2000 |
+
+Seen in live answers:
+
+- Filings are parallel arrays, newest first; `acceptanceDateTime` is UTC (an Apple 8-K of
+  16:30 New York time reads `20:30:..Z` in summer).
+- Share classes are written with a dash (`BRK-B`).
+- 8-K filings list their items (`2.02,9.01`).
+- The submissions answers carry no `ETag` or `Last-Modified`, so they cannot be asked for
+  conditionally.
+
+### Which company a security is
+
+All three must hold, else no filings are shown:
+
+1. The ticker, written the SEC's way, is in the ticker list.
+2. The company's name there agrees with the name Alpaca gives the security
+   (`GET /v2/assets/{symbol}`, paper host then live).
+3. The company's own record claims the ticker.
+
+Confirmed for 7 days. A security that fails is asked about again after a day.
+
+### When results came out
+
+The 10-Q or 10-K filing date is not the announcement. The announcement is the latest 8-K with item
+2.02 filed after the period ended and no later than the report. Without one, only the filing is
+known, and it must be shown as a filing. Not handled: foreign filers announcing by 6-K, and an 8-K
+2.02 that is not about a period's results.
+
 ## Cache
 
 One SQLite file, `fundamentals.sqlite`, in the directory the application names. It holds only what

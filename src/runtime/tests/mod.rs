@@ -1,5 +1,7 @@
 use super::*;
-use crate::testing::{FakeAlpaca, FakeTransport, ManualClock, TempDir};
+use crate::Provider;
+use crate::runtime::loads::FILINGS_TTL_MS;
+use crate::testing::{FakeAlpaca, FakeContact, FakeTransport, ManualClock, TempDir};
 use std::sync::mpsc;
 use std::time::Instant;
 
@@ -15,6 +17,7 @@ struct Rig {
     transport: Arc<FakeTransport>,
     clock: Arc<ManualClock>,
     alpaca: Arc<FakeAlpaca>,
+    contact: Arc<FakeContact>,
 }
 
 impl Rig {
@@ -24,6 +27,7 @@ impl Rig {
             transport: Arc::new(FakeTransport::new()),
             clock: Arc::new(ManualClock::at(START_MS)),
             alpaca: Arc::new(FakeAlpaca::new(true)),
+            contact: Arc::new(FakeContact::new(true)),
         };
         rig.transport
             .respond("corporate-actions", 200, ONE_DIVIDEND);
@@ -36,6 +40,8 @@ impl Rig {
             cache_dir: self.directory.path().to_owned(),
             transport: self.transport.clone(),
             alpaca: self.alpaca.clone(),
+            sec: self.contact.clone(),
+            product: "DegenView/9.9".into(),
             clock: self.clock.clone(),
             on_change: Arc::new(move || {
                 let _ = changed.send(());
@@ -73,17 +79,18 @@ fn until(
 fn dividends(snapshot: &Snapshot) -> usize {
     snapshot
         .actions
+        .data
         .as_ref()
         .map_or(0, |actions| actions.value.dividends.len())
 }
 
 fn settled(snapshot: &Snapshot) -> bool {
-    !snapshot.loading
+    !snapshot.actions.loading && !snapshot.filings.loading
 }
 
 /// Asks, as a caller showing the data would, and waits for the answer.
 fn ask(service: &Fundamentals, changes: &mpsc::Receiver<()>) -> Snapshot {
-    service.request(&symbol(), Priority::Interactive);
+    service.request(&symbol(), Part::Actions, Priority::Interactive);
     until(service, changes, settled)
 }
 
@@ -97,7 +104,7 @@ fn nothing_is_fetched_until_something_is_asked_for() {
     let rig = Rig::new();
     let (service, _changes) = rig.service();
     let snapshot = service.snapshot(&symbol());
-    assert!(!snapshot.loading && snapshot.actions.is_none());
+    assert!(!snapshot.actions.loading && snapshot.actions.data.is_none());
     assert_eq!(rig.requests(), 0);
 }
 
@@ -105,14 +112,14 @@ fn nothing_is_fetched_until_something_is_asked_for() {
 fn asking_over_and_over_downloads_once() {
     let rig = Rig::new();
     let (service, changes) = rig.service();
-    service.request(&symbol(), Priority::Visible);
-    assert!(service.snapshot(&symbol()).loading);
+    service.request(&symbol(), Part::Actions, Priority::Visible);
+    assert!(service.snapshot(&symbol()).actions.loading);
     for _ in 0..100 {
-        service.request(&symbol(), Priority::Interactive);
+        service.request(&symbol(), Part::Actions, Priority::Interactive);
     }
     let snapshot = until(&service, &changes, settled);
     assert_eq!(dividends(&snapshot), 1);
-    assert_eq!(snapshot.error, None);
+    assert_eq!(snapshot.actions.error, None);
     ask(&service, &changes);
     quiet();
     assert_eq!(rig.requests(), 1);
@@ -134,7 +141,7 @@ fn it_is_downloaded_again_after_an_hour_and_only_when_asked_for() {
     rig.clock.advance(1);
     quiet();
     assert_eq!(rig.requests(), 1, "nobody asked");
-    service.request(&symbol(), Priority::Interactive);
+    service.request(&symbol(), Part::Actions, Priority::Interactive);
     until(&service, &changes, |snapshot| dividends(snapshot) == 2);
 }
 
@@ -159,10 +166,12 @@ fn good_data_stays_when_a_download_fails_and_a_retry_comes_later() {
 
     rig.transport.fail("corporate-actions");
     rig.clock.advance(ACTIONS_TTL_MS);
-    service.request(&symbol(), Priority::Interactive);
-    let failed = until(&service, &changes, |snapshot| snapshot.error.is_some());
+    service.request(&symbol(), Part::Actions, Priority::Interactive);
+    let failed = until(&service, &changes, |snapshot| {
+        snapshot.actions.error.is_some()
+    });
     assert_eq!(dividends(&failed), 1);
-    assert!(matches!(failed.error, Some(Error::Network { .. })));
+    assert!(matches!(failed.actions.error, Some(Error::Network { .. })));
 
     rig.transport
         .respond("corporate-actions", 200, TWO_DIVIDENDS);
@@ -171,9 +180,9 @@ fn good_data_stays_when_a_download_fails_and_a_retry_comes_later() {
     quiet();
     assert_eq!(rig.requests(), 2, "still backing off");
     rig.clock.advance(1);
-    service.request(&symbol(), Priority::Interactive);
+    service.request(&symbol(), Part::Actions, Priority::Interactive);
     let recovered = until(&service, &changes, |snapshot| dividends(snapshot) == 2);
-    assert_eq!(recovered.error, None);
+    assert_eq!(recovered.actions.error, None);
 }
 
 #[test]
@@ -183,7 +192,7 @@ fn without_keys_nothing_is_sent_until_they_are_saved() {
     let (service, changes) = rig.service();
     let snapshot = ask(&service, &changes);
     assert_eq!(
-        snapshot.error,
+        snapshot.actions.error,
         Some(Error::MissingCredentials(Provider::Alpaca))
     );
     rig.clock.advance(24 * ACTIONS_TTL_MS);
@@ -193,9 +202,9 @@ fn without_keys_nothing_is_sent_until_they_are_saved() {
 
     rig.alpaca.set_configured(true);
     service.retry();
-    service.request(&symbol(), Priority::Interactive);
+    service.request(&symbol(), Part::Actions, Priority::Interactive);
     let snapshot = until(&service, &changes, |snapshot| dividends(snapshot) == 1);
-    assert_eq!(snapshot.error, None);
+    assert_eq!(snapshot.actions.error, None);
 }
 
 #[test]
@@ -204,7 +213,7 @@ fn clearing_deletes_the_cache_and_the_next_request_downloads_again() {
     let (service, changes) = rig.service();
     ask(&service, &changes);
     service.clear().expect("clear");
-    assert!(service.snapshot(&symbol()).actions.is_none());
+    assert!(service.snapshot(&symbol()).actions.data.is_none());
     let snapshot = ask(&service, &changes);
     assert_eq!(dividends(&snapshot), 1);
     assert_eq!(rig.requests(), 2);
@@ -218,3 +227,5 @@ fn the_revision_rises_with_every_change() {
     ask(&service, &changes);
     assert!(service.revision() > before);
 }
+
+mod filings;
