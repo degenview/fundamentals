@@ -183,3 +183,29 @@ impl Drop for TempDir {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
+
+/// Facts of annual figures in US dollars for calendar years: for each `us-gaap` tag, the value
+/// of each year. For an application's tests of what it shows.
+///
+/// # Panics
+/// Never, for years 1 to 9999.
+pub fn annual_facts(concepts: &[(&str, &[(i32, f64)])]) -> crate::CompanyFacts {
+    let concepts: Vec<String> = concepts
+        .iter()
+        .map(|(tag, values)| {
+            let facts: Vec<String> = values
+                .iter()
+                .map(|(year, value)| {
+                    format!(
+                        "{{\"start\":\"{year}-01-01\",\"end\":\"{year}-12-31\",\"val\":{value},\
+                         \"accn\":\"k{year}\",\"form\":\"10-K\",\"filed\":\"{}-02-01\"}}",
+                        year + 1
+                    )
+                })
+                .collect();
+            format!("\"{tag}\":{{\"units\":{{\"USD\":[{}]}}}}", facts.join(","))
+        })
+        .collect();
+    let body = format!("{{\"facts\":{{\"us-gaap\":{{{}}}}}}}", concepts.join(","));
+    crate::financials::parse_facts(body.as_bytes(), &[]).expect("facts")
+}
