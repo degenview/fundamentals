@@ -11,6 +11,8 @@ Today, for US-listed securities:
 - its **reported figures**, normalized from XBRL into fiscal quarters, halves, years and trailing
   twelve months, with what was first reported and when,
 - **ratios** per period, and **valuation** at a price you pass in.
+- **statement tables** with year-on-year change, and a **dividend summary** (totals by year,
+  how often, growth, the next one).
 
 ```rust,no_run
 use degenview_fundamentals::{

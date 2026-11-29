@@ -389,3 +389,60 @@ fn a_ratio_over_a_deficit_is_not_given() {
             .is_empty()
     );
 }
+
+#[test]
+fn the_latest_figure_of_a_flow_is_twelve_months_never_one_quarter() {
+    let company = facts(&[net_income()]);
+    // The fourth quarter and the year end on one day.
+    assert_eq!(
+        company.latest(MetricId::NetIncome).map(|o| o.value()),
+        Some(100.0)
+    );
+    let one_quarter = facts(&[concept("NetIncomeLoss", "USD", &[row(Q1, 30.0, "10-Q")])]);
+    assert!(one_quarter.latest(MetricId::NetIncome).is_none());
+}
+
+#[test]
+fn a_release_gets_the_quarters_figure_where_the_year_ends_with_it() {
+    let company = facts(&[net_income()]);
+    let end: crate::Day = YEAR.1.parse().unwrap();
+    assert_eq!(
+        company.by_period_end(MetricId::NetIncome)[&end].value(),
+        25.0
+    );
+}
+
+#[test]
+fn a_table_has_only_reported_rows_and_compares_with_a_year_before() {
+    let facts = crate::testing::annual_facts(&[
+        ("Revenues", &[(2022, 200.0), (2023, 250.0), (2024, 200.0)]),
+        ("NetIncomeLoss", &[(2023, -10.0), (2024, 5.0)]),
+    ]);
+    let rows = Statement::Income.rows(Industry::General);
+    let table = facts.table(rows, PeriodKind::Year, 20);
+    assert_eq!(
+        table
+            .columns
+            .iter()
+            .map(|c| c.fiscal_year)
+            .collect::<Vec<_>>(),
+        [2022, 2023, 2024]
+    );
+    assert_eq!(
+        table.rows.iter().map(|r| r.metric).collect::<Vec<_>>(),
+        [MetricId::Revenue, MetricId::NetIncome]
+    );
+    let growth = |row: usize| -> Vec<Option<f64>> {
+        table.rows[row]
+            .cells
+            .iter()
+            .map(|cell| cell.as_ref().and_then(|cell| cell.growth))
+            .collect()
+    };
+    assert_eq!(growth(0), [None, Some(0.25), Some(-0.2)]);
+    // From a loss of 10 to a profit of 5 is up by one and a half times the loss's size.
+    assert_eq!(growth(1), [None, None, Some(1.5)]);
+    assert!(table.rows[1].cells[0].is_none(), "not reported, not zero");
+    assert!(facts.table(rows, PeriodKind::Quarter, 20).is_empty());
+    assert_eq!(facts.table(rows, PeriodKind::Year, 2).columns.len(), 2);
+}

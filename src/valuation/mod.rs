@@ -14,8 +14,7 @@
 mod tests;
 
 use crate::{
-    CompanyFacts, CompanyFilings, CorporateActions, Day, Industry, MetricId, Observation, Payment,
-    PeriodKind, Split,
+    CompanyFacts, CompanyFilings, CorporateActions, Day, Industry, MetricId, Observation, Split,
 };
 
 /// A price-dependent figure.
@@ -97,23 +96,6 @@ pub type Valuation = Vec<(ValuationId, Result<f64, Unavailable>)>;
 /// A share count older than this does not describe the company today.
 const SHARES_MAX_AGE_DAYS: i32 = 200;
 
-/// The latest twelve months' figure: trailing, else the latest fiscal year (which is all some
-/// filers report).
-fn twelve_months(facts: &CompanyFacts, metric: MetricId) -> Option<Observation> {
-    let trailing = facts.series(metric, PeriodKind::TrailingTwelveMonths).pop();
-    let year = facts.series(metric, PeriodKind::Year).pop();
-    match (trailing, year) {
-        (Some(trailing), Some(year)) if year.end > trailing.end => Some(year),
-        (Some(trailing), _) => Some(trailing),
-        (None, year) => year,
-    }
-}
-
-/// The latest balance.
-fn latest(facts: &CompanyFacts, metric: MetricId) -> Option<Observation> {
-    facts.series(metric, PeriodKind::Quarter).pop()
-}
-
 /// New shares per old share from every split after `day`: what turns a share count stated then
 /// into today's, and divides a per-share figure stated then.
 pub fn split_factor(splits: &[Split], day: Day, today: Day) -> f64 {
@@ -156,22 +138,9 @@ fn one(input: &ValuationInput, id: ValuationId) -> Result<f64, Unavailable> {
     // Dividends are the security's own and need no company figure.
     if id == V::DividendYield {
         let actions = actions.ok_or(U::NotReported)?;
-        let since = today.plus(-365);
         let paid: f64 = actions
-            .dividends
+            .regular_last_year(today, Some(currency))
             .iter()
-            .filter(|dividend| dividend.ex_date > since && dividend.ex_date <= today)
-            .filter_map(|dividend| match &dividend.payment {
-                Payment::Cash {
-                    amount,
-                    special: false,
-                    currency: paid_in,
-                    ..
-                } if paid_in.as_deref().is_none_or(|paid_in| paid_in == currency) => {
-                    Some(amount / split_factor(splits, dividend.ex_date, today))
-                }
-                _ => None,
-            })
             .sum();
         return Ok(paid / price * 100.0);
     }
@@ -192,12 +161,13 @@ fn one(input: &ValuationInput, id: ValuationId) -> Result<f64, Unavailable> {
     };
     let positive = |value: f64| (value > 0.0).then_some(value).ok_or(U::NotMeaningful);
     let earnings_per_share = || -> Result<f64, U> {
-        let eps = twelve_months(facts, MetricId::EpsDiluted).ok_or(U::NotReported)?;
+        let eps = facts.latest(MetricId::EpsDiluted).ok_or(U::NotReported)?;
         // A filing made after a split already states it split; one made before does not.
         Ok(eps.value() / split_factor(splits, eps.latest.filed, today))
     };
     let market_cap = || -> Result<f64, U> {
-        let shares = latest(facts, MetricId::SharesOutstanding)
+        let shares = facts
+            .latest(MetricId::SharesOutstanding)
             .filter(|shares| today.epoch_days() - shares.end.epoch_days() <= SHARES_MAX_AGE_DAYS)
             .ok_or(U::SharesUnknown)?;
         let count = shares.value() * split_factor(splits, shares.latest.filed, today);
@@ -208,8 +178,8 @@ fn one(input: &ValuationInput, id: ValuationId) -> Result<f64, Unavailable> {
             // Debt is a bank's raw material, not its financing.
             return Err(U::NotForIndustry);
         }
-        let debt = value(latest(facts, MetricId::TotalDebt))?;
-        let cash = value(latest(facts, MetricId::Cash))?;
+        let debt = value(facts.latest(MetricId::TotalDebt))?;
+        let cash = value(facts.latest(MetricId::Cash))?;
         Ok(market_cap()? + debt - cash)
     };
     match id {
@@ -217,16 +187,16 @@ fn one(input: &ValuationInput, id: ValuationId) -> Result<f64, Unavailable> {
         V::EnterpriseValue => enterprise(),
         V::PriceToEarnings => Ok(price / positive(earnings_per_share()?)?),
         V::PriceToSales => {
-            let revenue = value(twelve_months(facts, MetricId::Revenue))?;
+            let revenue = value(facts.latest(MetricId::Revenue))?;
             Ok(market_cap()? / positive(revenue)?)
         }
         V::PriceToBook => {
-            let equity = value(latest(facts, MetricId::Equity))?;
+            let equity = value(facts.latest(MetricId::Equity))?;
             Ok(market_cap()? / positive(equity)?)
         }
         V::EvToEbitda => {
             let enterprise = enterprise()?;
-            let ebitda = value(twelve_months(facts, MetricId::Ebitda))?;
+            let ebitda = value(facts.latest(MetricId::Ebitda))?;
             Ok(enterprise / positive(ebitda)?)
         }
         V::EarningsYield => Ok(earnings_per_share()? / price * 100.0),
@@ -234,7 +204,7 @@ fn one(input: &ValuationInput, id: ValuationId) -> Result<f64, Unavailable> {
             if industry != Industry::General {
                 return Err(U::NotForIndustry);
             }
-            let free = value(twelve_months(facts, MetricId::FreeCashFlow))?;
+            let free = value(facts.latest(MetricId::FreeCashFlow))?;
             Ok(free / market_cap()? * 100.0)
         }
         V::DividendYield => Err(U::NotReported),

@@ -336,6 +336,42 @@ impl CompanyFacts {
         observations
     }
 
+    /// The figure that describes the company now: a balance's latest quarter; for anything that
+    /// runs over time the latest twelve months, else the latest fiscal year (which is all some
+    /// filers report). A single quarter's figure is never given as such a figure, except for a
+    /// ratio that has no twelve months.
+    pub fn latest(&self, metric: MetricId) -> Option<Observation> {
+        let last = |kind| self.series(metric, kind).pop();
+        if metric.kind() == MetricKind::Balance {
+            return last(PeriodKind::Quarter);
+        }
+        let twelve_months = match (
+            last(PeriodKind::TrailingTwelveMonths),
+            last(PeriodKind::Year),
+        ) {
+            (Some(trailing), Some(year)) if year.end > trailing.end => Some(year),
+            (Some(trailing), _) => Some(trailing),
+            (None, year) => year,
+        };
+        match metric.kind() {
+            MetricKind::Ratio => twelve_months.or_else(|| last(PeriodKind::Quarter)),
+            _ => twelve_months,
+        }
+    }
+
+    /// A metric's figure for the period ending on each day: the quarter's where there is one,
+    /// else the half's or the year's. What a results release reports.
+    pub fn by_period_end(&self, metric: MetricId) -> HashMap<Day, Observation> {
+        let mut by_end = HashMap::new();
+        // Later kinds win: a fiscal year's last quarter ends on the year's day.
+        for kind in [PeriodKind::Year, PeriodKind::HalfYear, PeriodKind::Quarter] {
+            for observation in self.series(metric, kind) {
+                by_end.insert(observation.end, observation);
+            }
+        }
+        by_end
+    }
+
     /// Every period of `metric`: from its concepts in order of preference, then derived, then
     /// from its formula.
     fn periods(&self, metric: MetricId) -> Periods {
