@@ -1,7 +1,7 @@
 //! Fetching each kind of dataset: what a worker does between the cache and the snapshot.
 
-use super::Inner;
 use super::entries::Payload;
+use super::{HeldTickers, Inner};
 use crate::company::{names_agree, sec_ticker};
 use crate::financials::parse_facts;
 use crate::lock::lock;
@@ -34,8 +34,13 @@ pub(super) fn is_fresh(at: i64, ttl: i64, now: i64) -> bool {
 
 impl Inner {
     /// The cached dataset of `symbol`, with when it was fetched.
-    pub(super) fn cached(&self, symbol: &Symbol, table: Table) -> Option<(i64, Payload)> {
-        let mut store = lock(&self.store);
+    pub(super) fn cached(
+        &self,
+        generation: u64,
+        symbol: &Symbol,
+        table: Table,
+    ) -> Option<(i64, Payload)> {
+        let mut store = self.store_of(generation)?;
         // An unreadable cache is no cache: the download replaces it.
         match table {
             Table::Actions => {
@@ -52,6 +57,14 @@ impl Inner {
             }
             Table::Tickers => None,
         }
+    }
+
+    /// The filings kept for `symbol`, with when they were fetched.
+    fn cached_filings(&self, generation: u64, symbol: &Symbol) -> Option<(i64, StoredFilings)> {
+        self.store_of(generation)?
+            .read::<StoredFilings>(symbol.as_str(), Table::Filings)
+            .ok()
+            .flatten()
     }
 
     pub(super) fn download_actions(
@@ -83,18 +96,20 @@ impl Inner {
 
     /// The company's filings, confirmed to be this security's. New filings are added to what was
     /// cached; older pages are read only when there is nothing to add to.
-    pub(super) fn download_filings(&self, symbol: &Symbol) -> Result<StoredFilings, Error> {
+    pub(super) fn download_filings(
+        &self,
+        generation: u64,
+        symbol: &Symbol,
+    ) -> Result<StoredFilings, Error> {
         let now = self.config.clock.now_ms();
-        let cached = lock(&self.store)
-            .read::<StoredFilings>(symbol.as_str(), Table::Filings)
-            .ok()
-            .flatten()
+        let cached = self
+            .cached_filings(generation, symbol)
             .map(|(_, stored)| stored);
         let (cik, verified_at_ms) = match &cached {
             Some(stored) if is_fresh(stored.verified_at_ms, IDENTITY_TTL_MS, now) => {
                 (stored.company.cik, stored.verified_at_ms)
             }
-            _ => (self.resolve(symbol)?, now),
+            _ => (self.resolve(generation, symbol)?, now),
         };
         let access = self.access();
         let mut submissions = self.sec.submissions(&access, cik)?;
@@ -136,12 +151,14 @@ impl Inner {
 
     /// The company's facts, and whether they hold its newest report's figures. The company is
     /// the one its filings were confirmed to be.
-    pub(super) fn download_facts(&self, symbol: &Symbol) -> Result<(CompanyFacts, bool), Error> {
+    pub(super) fn download_facts(
+        &self,
+        generation: u64,
+        symbol: &Symbol,
+    ) -> Result<(CompanyFacts, bool), Error> {
         let now = self.config.clock.now_ms();
-        let cached = lock(&self.store)
-            .read::<StoredFilings>(symbol.as_str(), Table::Filings)
-            .ok()
-            .flatten()
+        let cached = self
+            .cached_filings(generation, symbol)
             .filter(|(at, stored)| {
                 is_fresh(*at, FILINGS_TTL_MS, now)
                     && is_fresh(stored.verified_at_ms, IDENTITY_TTL_MS, now)
@@ -150,10 +167,12 @@ impl Inner {
         let stored = match cached {
             Some(stored) => stored,
             None => {
-                let stored = self.download_filings(symbol)?;
+                let stored = self.download_filings(generation, symbol)?;
                 // Kept for the filings that will be asked for next; a cache that cannot be
                 // written only costs that download again.
-                let _ = lock(&self.store).write(symbol.as_str(), Table::Filings, now, &stored);
+                if let Some(mut store) = self.store_of(generation) {
+                    let _ = store.write(symbol.as_str(), Table::Filings, now, &stored);
+                }
                 stored
             }
         };
@@ -183,8 +202,8 @@ impl Inner {
 
     /// The company of `symbol`: EDGAR must list the ticker under a name that agrees with the
     /// one Alpaca gives the security.
-    fn resolve(&self, symbol: &Symbol) -> Result<crate::Cik, Error> {
-        let list = self.ticker_list()?;
+    fn resolve(&self, generation: u64, symbol: &Symbol) -> Result<crate::Cik, Error> {
+        let list = self.ticker_list(generation)?;
         let (cik, registrant) = list
             .get(&sec_ticker(symbol))
             .ok_or(Error::NoCompany(NoCompany::NotListed))?;
@@ -207,32 +226,50 @@ impl Inner {
 
     /// EDGAR's ticker list, downloaded at most once a week and shared by every security. An old
     /// list serves while a new one cannot be had.
-    fn ticker_list(&self) -> Result<Arc<TickerList>, Error> {
+    fn ticker_list(&self, generation: u64) -> Result<Arc<TickerList>, Error> {
         let now = self.config.clock.now_ms();
         // Held across the download, so that one is made however many securities wait for it.
         let mut held = lock(&self.tickers);
-        if held.is_none() {
-            *held = lock(&self.store)
-                .read::<TickerList>(EVERYTHING, Table::Tickers)
-                .ok()
-                .flatten()
-                .map(|(at, list)| (at, Arc::new(list)));
-        }
-        if let Some((at, list)) = held.as_ref()
-            && is_fresh(*at, IDENTITY_TTL_MS, now)
+        if held
+            .as_ref()
+            .is_some_and(|held| held.generation < generation)
         {
-            return Ok(list.clone());
+            *held = None;
+        }
+        let keep = |fetched_at, list: TickerList| HeldTickers {
+            generation,
+            fetched_at,
+            list: Arc::new(list),
+        };
+        if held.is_none() {
+            *held = self
+                .store_of(generation)
+                .and_then(|mut store| {
+                    store
+                        .read::<TickerList>(EVERYTHING, Table::Tickers)
+                        .ok()
+                        .flatten()
+                })
+                .map(|(at, list)| keep(at, list));
+        }
+        if let Some(held) = held.as_ref()
+            && is_fresh(held.fetched_at, IDENTITY_TTL_MS, now)
+        {
+            return Ok(held.list.clone());
         }
         match self.sec.tickers(&self.access()) {
             Ok(list) => {
                 // A list that cannot be cached still serves this run.
-                let _ = lock(&self.store).write(EVERYTHING, Table::Tickers, now, &list);
-                let list = Arc::new(list);
-                *held = Some((now, list.clone()));
+                if let Some(mut store) = self.store_of(generation) {
+                    let _ = store.write(EVERYTHING, Table::Tickers, now, &list);
+                }
+                let fetched = keep(now, list);
+                let list = fetched.list.clone();
+                *held = Some(fetched);
                 Ok(list)
             }
             Err(error) => match held.as_ref() {
-                Some((_, list)) => Ok(list.clone()),
+                Some(held) => Ok(held.list.clone()),
                 None => Err(error),
             },
         }

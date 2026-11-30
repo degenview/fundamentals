@@ -302,3 +302,71 @@ fn a_registrant_without_xbrl_has_no_figures_rather_than_an_error() {
     assert_eq!(snapshot.facts.error, None);
     assert!(snapshot.facts.data.expect("facts").value.is_empty());
 }
+
+/// Answers as the script says, but holds the first request for `url_part` until released.
+struct Held {
+    script: Arc<FakeTransport>,
+    url_part: &'static str,
+    reached: mpsc::Sender<()>,
+    release: std::sync::Mutex<Option<mpsc::Receiver<()>>>,
+}
+
+impl crate::Transport for Held {
+    fn get(&self, request: &crate::Request) -> Result<crate::Response, crate::TransportError> {
+        if request.url.contains(self.url_part) {
+            let release = self.release.lock().expect("lock").take();
+            if let Some(release) = release {
+                self.reached.send(()).expect("the test waits");
+                release.recv().expect("released");
+            }
+        }
+        self.script.get(request)
+    }
+}
+
+/// Every request a facts load makes, in turn, is held while the cache is cleared.
+#[test]
+fn a_load_running_through_a_clear_does_not_bring_the_cache_back() {
+    for url_part in [
+        "company_tickers_exchange",
+        "/v2/assets/AAPL",
+        "CIK0000320193.json",
+        "submissions-001",
+        "companyfacts",
+    ] {
+        let rig = rig();
+        let (reached, held) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let (changed, changes) = mpsc::channel();
+        let service = Fundamentals::new(Config {
+            cache_dir: rig.directory.path().to_owned(),
+            transport: Arc::new(Held {
+                script: rig.transport.clone(),
+                url_part,
+                reached,
+                release: std::sync::Mutex::new(Some(released)),
+            }),
+            alpaca: rig.alpaca.clone(),
+            sec: rig.contact.clone(),
+            product: "DegenView/9.9".into(),
+            clock: rig.clock.clone(),
+            on_change: Arc::new(move || {
+                let _ = changed.send(());
+            }),
+        });
+        service.request(&symbol(), Part::Facts, Priority::Interactive);
+        held.recv_timeout(Duration::from_secs(5)).expect(url_part);
+        service.clear().expect("clear");
+        while changes.try_recv().is_ok() {}
+        release.send(()).expect("the worker waits");
+        // The worker reports once more when its job has ended.
+        changes
+            .recv_timeout(Duration::from_secs(5))
+            .expect(url_part);
+        let left: Vec<_> = std::fs::read_dir(rig.directory.path())
+            .expect("the directory")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert!(left.is_empty(), "{url_part}: {left:?}");
+    }
+}

@@ -20,7 +20,7 @@ use entries::{Entries, Job, Payload};
 use loads::{ACTIONS_TTL_MS, FACTS_TTL_MS, FILINGS_TTL_MS, dataset, is_fresh};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 const WORKERS: usize = 2;
@@ -137,8 +137,17 @@ struct Inner {
     generation: AtomicU64,
     alpaca_pace: Pacer,
     sec: Sec,
-    /// EDGAR's ticker list and when it was fetched.
-    tickers: Mutex<Option<(i64, Arc<TickerList>)>>,
+    /// EDGAR's ticker list.
+    tickers: Mutex<Option<HeldTickers>>,
+}
+
+/// The ticker list in memory, when it was fetched and the generation of the cache it belongs to.
+/// Its lock is held across a download, so a clear does not take it: a list from before one is
+/// told by its generation.
+struct HeldTickers {
+    generation: u64,
+    fetched_at: i64,
+    list: Arc<TickerList>,
 }
 
 /// Stops the workers when the last [`Fundamentals`] is dropped.
@@ -225,7 +234,6 @@ impl Fundamentals {
             inner.generation.fetch_add(1, Ordering::AcqRel);
             store.clear()
         };
-        *lock(&inner.tickers) = None;
         lock(&inner.entries).forget();
         inner.changed();
         cleared
@@ -265,7 +273,7 @@ impl Inner {
             Part::Facts => (Table::Facts, FACTS_TTL_MS),
         };
         if job.read_cache {
-            let cached = self.cached(symbol, table);
+            let cached = self.cached(job.generation, symbol, table);
             let now = self.config.clock.now_ms();
             let fresh_until = cached
                 .as_ref()
@@ -283,7 +291,7 @@ impl Inner {
                 self.keep(job, table, &actions)
                     .map(|(now, error)| (Payload::Actions(dataset(actions, now)), error, now + ttl))
             }),
-            Part::Filings => self.download_filings(symbol).map(|stored| {
+            Part::Filings => self.download_filings(job.generation, symbol).map(|stored| {
                 self.keep(job, table, &stored).map(|(now, error)| {
                     self.hurry_facts(symbol, &stored.company, now);
                     (
@@ -293,13 +301,15 @@ impl Inner {
                     )
                 })
             }),
-            Part::Facts => self.download_facts(symbol).map(|(facts, complete)| {
-                self.keep(job, table, &facts).map(|(now, error)| {
-                    // EDGAR adds a new report's figures a while after the report itself.
-                    let ttl = if complete { ttl } else { FILINGS_TTL_MS };
-                    (Payload::Facts(dataset(facts, now)), error, now + ttl)
-                })
-            }),
+            Part::Facts => self
+                .download_facts(job.generation, symbol)
+                .map(|(facts, complete)| {
+                    self.keep(job, table, &facts).map(|(now, error)| {
+                        // EDGAR adds a new report's figures a while after the report itself.
+                        let ttl = if complete { ttl } else { FILINGS_TTL_MS };
+                        (Payload::Facts(dataset(facts, now)), error, now + ttl)
+                    })
+                }),
         };
         match outcome {
             Ok(Some((data, cache_error, due))) => {
@@ -308,13 +318,23 @@ impl Inner {
             // The cache was cleared while this ran.
             Ok(None) => {}
             Err(error) => {
-                if matches!(error, Error::NoCompany(_)) {
-                    let _ = lock(&self.store).remove(symbol.as_str(), table);
+                if matches!(error, Error::NoCompany(_))
+                    && let Some(mut store) = self.store_of(job.generation)
+                {
+                    let _ = store.remove(symbol.as_str(), table);
                 }
                 let now = self.config.clock.now_ms();
                 self.publish(job, |entry| entry.failed(error, now));
             }
         }
+    }
+
+    /// The cache, for a job that began at `generation`: `None` once it was cleared since. The one
+    /// way a job reaches the file, as even a read would create it again.
+    fn store_of(&self, generation: u64) -> Option<MutexGuard<'_, Store>> {
+        // Cleared under this lock, so the check holds for as long as the guard does.
+        let store = lock(&self.store);
+        (self.generation.load(Ordering::Acquire) == generation).then_some(store)
     }
 
     /// Writes a download to the cache unless it was cleared meanwhile. Returns when, and why it
@@ -326,10 +346,7 @@ impl Inner {
         value: &T,
     ) -> Option<(i64, Option<Error>)> {
         let now = self.config.clock.now_ms();
-        let mut store = lock(&self.store);
-        if self.generation.load(Ordering::Acquire) != job.generation {
-            return None;
-        }
+        let mut store = self.store_of(job.generation)?;
         Some((
             now,
             store.write(job.key.0.as_str(), table, now, value).err(),

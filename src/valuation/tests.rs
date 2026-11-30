@@ -58,13 +58,40 @@ fn per_share(mut facts: CompanyFacts) -> CompanyFacts {
     facts
 }
 
+/// A security with no split or dividend.
+fn none() -> CorporateActions {
+    CorporateActions {
+        dividends: Vec::new(),
+        splits: Vec::new(),
+    }
+}
+
+#[test]
+fn nothing_that_depends_on_a_split_is_given_while_the_actions_are_unknown() {
+    let facts = per_share(annual_facts(&[
+        ("Revenues", &[(2024, 1000.0)]),
+        ("NetIncomeLoss", &[(2024, 100.0)]),
+        ("EarningsPerShareDiluted", &[(2024, 8.0)]),
+    ]));
+    let filings = filings("10-K", "3571");
+    for id in ValuationId::ALL {
+        let value = get(&facts, &filings, None, Some((40.0, "USD")), id);
+        assert!(value.is_err(), "{id:?}: {value:?}");
+    }
+}
+
 #[test]
 fn price_over_earnings_follows_a_split_made_since_the_figure_was_filed() {
     let facts = per_share(facts(100.0, 8.0));
     let filings = filings("10-K", "3571");
     let price = Some((40.0, "USD"));
     let pe = ValuationId::PriceToEarnings;
-    assert_eq!(get(&facts, &filings, None, price, pe), Ok(5.0));
+    // Not knowing the splits is not knowing there were none.
+    assert_eq!(
+        get(&facts, &filings, None, price, pe),
+        Err(Unavailable::ActionsUnknown)
+    );
+    assert_eq!(get(&facts, &filings, Some(&none()), price, pe), Ok(5.0));
     let split = CorporateActions {
         dividends: Vec::new(),
         splits: vec![Split {
@@ -87,9 +114,10 @@ fn what_cannot_be_compared_says_why() {
     let price = Some((40.0, "USD"));
     let pe = ValuationId::PriceToEarnings;
     assert_eq!(
-        get(&loss, &us, None, price, pe),
+        get(&loss, &us, Some(&none()), price, pe),
         Err(Unavailable::NotMeaningful)
     );
+    // Reasons that no later answer changes are given while the actions are still unknown.
     assert_eq!(get(&loss, &us, None, None, pe), Err(Unavailable::NoPrice));
     assert_eq!(
         get(&loss, &us, None, Some((40.0, "CHF")), pe),

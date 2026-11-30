@@ -72,6 +72,9 @@ pub enum Unavailable {
     CurrencyDiffers,
     /// The figure says nothing about a business of this kind.
     NotForIndustry,
+    /// The security's splits and dividends are not known, so what the company stated cannot be
+    /// set against today's price.
+    ActionsUnknown,
 }
 
 /// What the figures are worked out from.
@@ -81,7 +84,8 @@ pub struct ValuationInput<'a> {
     pub facts: &'a CompanyFacts,
     /// The company's filings.
     pub filings: &'a CompanyFilings,
-    /// Splits and dividends of the security.
+    /// Splits and dividends of the security. `None` while they are not known, which is not the
+    /// same as there having been none.
     pub actions: Option<&'a CorporateActions>,
     /// The share price and its ISO 4217 currency.
     pub price: Option<(f64, &'a str)>,
@@ -134,10 +138,14 @@ fn one(input: &ValuationInput, id: ValuationId) -> Result<f64, Unavailable> {
     let (price, currency) = price
         .filter(|(price, _)| price.is_finite() && *price > 0.0)
         .ok_or(U::NoPrice)?;
-    let splits = actions.map_or(&[][..], |actions| &actions.splits);
+    let splits = || {
+        actions
+            .map(|actions| actions.splits.as_slice())
+            .ok_or(U::ActionsUnknown)
+    };
     // Dividends are the security's own and need no company figure.
     if id == V::DividendYield {
-        let actions = actions.ok_or(U::NotReported)?;
+        let actions = actions.ok_or(U::ActionsUnknown)?;
         let paid: f64 = actions
             .regular_last_year(today, Some(currency))
             .iter()
@@ -163,14 +171,14 @@ fn one(input: &ValuationInput, id: ValuationId) -> Result<f64, Unavailable> {
     let earnings_per_share = || -> Result<f64, U> {
         let eps = facts.latest(MetricId::EpsDiluted).ok_or(U::NotReported)?;
         // A filing made after a split already states it split; one made before does not.
-        Ok(eps.value() / split_factor(splits, eps.latest.filed, today))
+        Ok(eps.value() / split_factor(splits()?, eps.latest.filed, today))
     };
     let market_cap = || -> Result<f64, U> {
         let shares = facts
             .latest(MetricId::SharesOutstanding)
             .filter(|shares| today.epoch_days() - shares.end.epoch_days() <= SHARES_MAX_AGE_DAYS)
             .ok_or(U::SharesUnknown)?;
-        let count = shares.value() * split_factor(splits, shares.latest.filed, today);
+        let count = shares.value() * split_factor(splits()?, shares.latest.filed, today);
         Ok(count * price)
     };
     let enterprise = || -> Result<f64, U> {
