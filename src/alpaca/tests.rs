@@ -156,3 +156,24 @@ fn pagination_that_never_ends_is_refused_rather_than_cut_short() {
     assert!(matches!(fetch(&transport), Err(Error::Malformed { .. })));
     assert_eq!(transport.sent().len(), MAX_PAGES);
 }
+
+#[test]
+fn no_damaged_page_of_actions_makes_the_reader_or_the_summary_panic() {
+    let page: serde_json::Value = serde_json::from_str(FIRST).expect("json");
+    let today: crate::Day = "2025-06-01".parse().expect("a date");
+    for seed in 0..4_000_u64 {
+        let mut damage = crate::mutate::Damage::new(seed);
+        let body = serde_json::to_vec(&damage.apply(&page, 2 + seed % 12)).expect("json");
+        let mut collected = wire::Collected::default();
+        if collected.add_page(&body).is_err() {
+            continue;
+        }
+        if let Ok(actions) = collected.finish() {
+            let summary = actions.dividend_summary(today);
+            assert!(summary.by_year.len() <= actions.dividends.len());
+            for day in [today, crate::Day::from_epoch_days(-700_000)] {
+                let _ = crate::split_factor(&actions.splits, day, today);
+            }
+        }
+    }
+}

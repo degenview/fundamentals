@@ -700,3 +700,71 @@ fn a_series_asked_for_again_is_the_same_and_a_copy_of_the_facts_keeps_it() {
     assert_eq!(copy, facts);
     assert_eq!(copy.series(MetricId::NetIncome, PeriodKind::Quarter), first);
 }
+
+#[test]
+fn no_damaged_facts_make_the_reader_or_any_figure_panic() {
+    let body = format!(
+        r#"{{"cik":1,"entityName":"Fixture","facts":{{"us-gaap":{{{},{},{}}}}}}}"#,
+        net_income(),
+        cash_flow(),
+        concept(
+            "Assets",
+            "USD",
+            &[("", YEAR.1, 5.0, "k", "10-K", "2024-11-01")]
+        ),
+    );
+    let whole: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let mut parsed = 0;
+    for seed in 0..3_000_u64 {
+        let mut damage = crate::mutate::Damage::new(seed);
+        let damaged = serde_json::to_vec(&damage.apply(&whole, 6 + seed % 80)).expect("json");
+        let Ok(facts) = parse_facts(&damaged, &[]) else {
+            continue;
+        };
+        parsed += 1;
+        every_figure(&facts);
+    }
+    assert!(parsed > 100, "enough rounds got past the reader: {parsed}");
+}
+
+/// Works out everything a host can ask of `facts`.
+fn every_figure(facts: &CompanyFacts) {
+    let kinds = [
+        PeriodKind::Quarter,
+        PeriodKind::HalfYear,
+        PeriodKind::Year,
+        PeriodKind::TrailingTwelveMonths,
+    ];
+    for &metric in MetricId::ALL {
+        let _ = facts.latest(metric);
+        let _ = facts.by_period_end(metric);
+        for kind in kinds {
+            let _ = facts.series(metric, kind);
+        }
+    }
+    for statement in [
+        Statement::Income,
+        Statement::BalanceSheet,
+        Statement::CashFlow,
+    ] {
+        for kind in kinds {
+            let _ = facts.table(statement.rows(Industry::General), kind, 20);
+        }
+    }
+    let company = CompanyFilings {
+        cik: crate::Cik::new(1),
+        name: "Fixture".into(),
+        industry: None,
+        filings: Vec::new(),
+    };
+    let _ = facts.missing_report(&company);
+    for price in [0.0, -1.0, 1.0e308, f64::INFINITY, f64::NAN] {
+        let _ = crate::valuation(&crate::ValuationInput {
+            facts,
+            filings: &company,
+            actions: None,
+            price: Some((price, "USD")),
+            today: crate::Day::from_epoch_days(20_000),
+        });
+    }
+}

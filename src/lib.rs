@@ -25,6 +25,8 @@ mod error;
 mod events;
 mod financials;
 mod lock;
+#[cfg(test)]
+mod mutate;
 mod pace;
 mod runtime;
 mod sec;
