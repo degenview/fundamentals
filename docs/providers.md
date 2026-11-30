@@ -106,7 +106,8 @@ year to date; there is no fourth quarter.
   from the figure that includes others' share less that share.
 
 The feed itself can be behind: on 2026-11-29 it lacked NextEra's two latest 10-Qs and Toyota's and
-TSMC's latest 20-F. `CompanyFacts::missing_report` names the report not reached.
+TSMC's latest 20-F. `CompanyFacts::missing_report` names the newest report not reached and
+`CompanyFacts::newest_period` says how far the figures do reach.
 
 Not handled: segment (dimensional) facts, a company's own extension concepts, share counts by
 class, and figures only in exhibits.

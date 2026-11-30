@@ -6,7 +6,7 @@
 //! `fp` and `frame` describe the filing or a calendar quarter, not the fact, and are ignored.
 
 use super::metric;
-use super::series::Calendar;
+use super::series::{Calendar, SeriesCache};
 use crate::{CompanyFilings, Day, Filing};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -47,6 +47,9 @@ pub struct CompanyFacts {
     /// figure was most of what a figure cost.
     #[serde(skip)]
     pub(super) calendar: OnceLock<Calendar>,
+    /// The series already worked out: a valuation asks for the same dozen at every price.
+    #[serde(skip)]
+    pub(super) cache: SeriesCache,
 }
 
 impl PartialEq for CompanyFacts {
@@ -61,6 +64,11 @@ impl CompanyFacts {
         self.concepts.is_empty()
     }
 
+    /// The end of the newest period any figure here is reported for.
+    pub fn newest_period(&self) -> Option<Day> {
+        self.calendar().newest
+    }
+
     /// The newest 10-Q, 10-K, 20-F or 40-F of `filings` whose period no figure here reaches:
     /// the SEC's figures can be weeks or a year behind its filings, and what is shown is then
     /// older than it looks.
@@ -72,7 +80,7 @@ impl CompanyFacts {
             .filter(|f| f.period.is_some())
             .max_by_key(|f| f.period)?;
         // A report's stated period end can differ from its figures' by a few days.
-        let reached = self.calendar().newest.map(|newest| newest.plus(7));
+        let reached = self.newest_period().map(|newest| newest.plus(7));
         (reached < report.period).then_some(report)
     }
 
@@ -88,6 +96,7 @@ impl CompanyFacts {
         for concept in self.concepts.iter_mut().filter(|c| c.tag == tag) {
             unit.clone_into(&mut concept.unit);
         }
+        self.cache = SeriesCache::default();
     }
 
     pub(super) fn facts_of(&self, taxonomy: &str, tag: &str, unit: &str) -> &[Fact] {
@@ -154,6 +163,7 @@ pub(crate) fn parse(body: &[u8], filings: &[Filing]) -> Result<CompanyFacts, Str
     concepts.sort_by(|a, b| (&a.taxonomy, &a.tag, &a.unit).cmp(&(&b.taxonomy, &b.tag, &b.unit)));
     Ok(CompanyFacts {
         calendar: OnceLock::new(),
+        cache: SeriesCache::default(),
         currency: currency(&concepts),
         concepts,
     })
