@@ -2,7 +2,10 @@
 
 ## Alpaca corporate actions
 
-`GET https://data.alpaca.markets/v1/corporate-actions`, with the user's market data keys.
+`GET https://data.alpaca.markets/v1/corporate-actions`, with the user's market data keys (`APCA-API-KEY-ID`/`APCA-API-SECRET-KEY`) or, when the
+application offers a sign-in with Alpaca, the sign-in's OAuth access token (`Authorization: Bearer`).
+The bearer form is the one Alpaca documents for its data API under OAuth; it is not yet checked
+against this endpoint with a real token (`AlpacaCredentials::auth`).
 
 Verified against the endpoint's reference:
 
