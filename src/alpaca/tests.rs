@@ -10,10 +10,14 @@ fn keys() -> AlpacaKeys {
 }
 
 fn fetch(transport: &FakeTransport) -> Result<CorporateActions, Error> {
+    fetch_with(transport, &AlpacaAuth::Keys(keys()))
+}
+
+fn fetch_with(transport: &FakeTransport, auth: &AlpacaAuth) -> Result<CorporateActions, Error> {
     corporate_actions(
         transport,
         &Pacer::unpaced(),
-        &keys(),
+        auth,
         &Symbol::new("AAPL").unwrap(),
         "2024-08-01".parse().unwrap(),
     )
@@ -77,6 +81,42 @@ fn every_page_is_read_and_actions_come_out_in_ex_date_order_once() {
             ("APCA-API-SECRET-KEY", "secret".to_owned())
         ]
     );
+}
+
+#[test]
+fn a_sign_in_token_is_sent_as_a_bearer_and_never_as_keys() {
+    let transport = FakeTransport::new();
+    transport.respond("corporate-actions", 200, r#"{"corporate_actions":{}}"#);
+    fetch_with(&transport, &AlpacaAuth::Token("tok-1".into())).expect("an empty answer is fine");
+    assert_eq!(
+        transport.sent()[0].headers,
+        [("Authorization", "Bearer tok-1".to_owned())]
+    );
+}
+
+#[test]
+fn credentials_that_only_know_keys_are_sent_as_keys() {
+    struct OnlyKeys;
+    impl AlpacaCredentials for OnlyKeys {
+        fn keys(&self) -> Option<AlpacaKeys> {
+            Some(keys())
+        }
+    }
+    let auth = OnlyKeys.auth().expect("the keys");
+    assert_eq!(
+        auth.headers(),
+        [
+            ("APCA-API-KEY-ID", "id".to_owned()),
+            ("APCA-API-SECRET-KEY", "secret".to_owned())
+        ]
+    );
+}
+
+#[test]
+fn what_prints_a_credential_shows_none_of_it() {
+    let token = AlpacaAuth::Token("tok-secret".into());
+    let keys = AlpacaAuth::Keys(keys());
+    assert!(!format!("{token:?}{keys:?}").contains("secret"));
 }
 
 #[test]

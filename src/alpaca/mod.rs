@@ -40,26 +40,62 @@ impl fmt::Debug for AlpacaKeys {
     }
 }
 
-/// Where the user's Alpaca keys come from. Asked on a worker thread before each download.
+/// How a request proves whose it is: the user's API keys, or the access token of a sign-in with
+/// Alpaca (OAuth), which the application obtains itself.
+#[derive(Clone)]
+pub enum AlpacaAuth {
+    /// An API key id and secret, sent as `APCA-API-KEY-ID` and `APCA-API-SECRET-KEY`.
+    Keys(AlpacaKeys),
+    /// An OAuth access token, sent as `Authorization: Bearer`.
+    Token(String),
+}
+
+impl fmt::Debug for AlpacaAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Keys(_) => "AlpacaAuth::Keys(..)",
+            Self::Token(_) => "AlpacaAuth::Token(..)",
+        })
+    }
+}
+
+impl AlpacaAuth {
+    /// The headers that carry it. They hold a secret: only into a request.
+    fn headers(&self) -> Vec<(&'static str, String)> {
+        match self {
+            Self::Keys(keys) => vec![
+                ("APCA-API-KEY-ID", keys.key_id.clone()),
+                ("APCA-API-SECRET-KEY", keys.secret.clone()),
+            ],
+            Self::Token(token) => vec![("Authorization", format!("Bearer {token}"))],
+        }
+    }
+}
+
+/// Where the user's Alpaca credentials come from. Asked on a worker thread before each download.
 pub trait AlpacaCredentials: Send + Sync {
     /// The keys, or `None` when none are configured.
     fn keys(&self) -> Option<AlpacaKeys>;
+
+    /// What a request is sent with. By default the keys; an application that also offers a sign-in
+    /// with Alpaca overrides it to return the token first, so the sign-in is used while there is
+    /// one and the keys remain for when it is gone.
+    fn auth(&self) -> Option<AlpacaAuth> {
+        self.keys().map(AlpacaAuth::Keys)
+    }
 }
 
 /// One signed GET.
 fn send(
     transport: &dyn Transport,
     pacer: &Pacer,
-    keys: &AlpacaKeys,
+    auth: &AlpacaAuth,
     url: String,
 ) -> Result<Response, TransportError> {
     pacer.wait();
     transport.get(&Request {
         url,
-        headers: vec![
-            ("APCA-API-KEY-ID", keys.key_id.clone()),
-            ("APCA-API-SECRET-KEY", keys.secret.clone()),
-        ],
+        headers: auth.headers(),
         max_body_bytes: MAX_BODY_BYTES,
     })
 }
@@ -68,7 +104,7 @@ fn send(
 pub(crate) fn corporate_actions(
     transport: &dyn Transport,
     pacer: &Pacer,
-    keys: &AlpacaKeys,
+    auth: &AlpacaAuth,
     symbol: &Symbol,
     today: Day,
 ) -> Result<CorporateActions, Error> {
@@ -79,7 +115,7 @@ pub(crate) fn corporate_actions(
     let mut collected = wire::Collected::default();
     let mut url = first_page.clone();
     for _ in 0..MAX_PAGES {
-        let body = body_of(send(transport, pacer, keys, url))?;
+        let body = body_of(send(transport, pacer, auth, url))?;
         match collected.add_page(&body).map_err(malformed)? {
             Some(token) => url = format!("{first_page}&page_token={}", query_escape(&token)),
             None => return collected.finish().map_err(malformed),

@@ -38,7 +38,7 @@ mod valuation;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
-pub use alpaca::{AlpacaCredentials, AlpacaKeys};
+pub use alpaca::{AlpacaAuth, AlpacaCredentials, AlpacaKeys};
 pub use clock::{Clock, SystemClock};
 pub use company::{Cik, CompanyFilings, Filing, ResultsRelease};
 pub use day::{Day, ParseDayError};

@@ -71,15 +71,15 @@ impl Inner {
         &self,
         symbol: &Symbol,
     ) -> Result<crate::CorporateActions, Error> {
-        let keys = self
+        let auth = self
             .config
             .alpaca
-            .keys()
+            .auth()
             .ok_or(Error::MissingCredentials(Provider::Alpaca))?;
         crate::alpaca::corporate_actions(
             self.config.transport.as_ref(),
             &self.alpaca_pace,
-            &keys,
+            &auth,
             symbol,
             Day::from_unix_ms(self.config.clock.now_ms()),
         )
@@ -207,15 +207,15 @@ impl Inner {
         let (cik, registrant) = list
             .get(&sec_ticker(symbol))
             .ok_or(Error::NoCompany(NoCompany::NotListed))?;
-        let keys = self
+        let auth = self
             .config
             .alpaca
-            .keys()
+            .auth()
             .ok_or(Error::MissingCredentials(Provider::Alpaca))?;
         let security = crate::alpaca::asset_name(
             self.config.transport.as_ref(),
             &self.alpaca_pace,
-            &keys,
+            &auth,
             symbol,
         )?;
         if !names_agree(&security, registrant) {
